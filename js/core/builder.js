@@ -6262,8 +6262,10 @@ function renderKeyBindingsUI() {
 }
 
 function keyCodeLabel(code) {
-  const named = { Space: 'Space', ShiftLeft: 'Shift', ShiftRight: 'Shift', ControlLeft: 'Ctrl', ControlRight: 'Ctrl',
-    AltLeft: 'Alt', AltRight: 'Alt', ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→', Enter: 'Enter', Tab: 'Tab' };
+  const named = {
+    Space: 'Space', ShiftLeft: 'Shift', ShiftRight: 'Shift', ControlLeft: 'Ctrl', ControlRight: 'Ctrl',
+    AltLeft: 'Alt', AltRight: 'Alt', ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→', Enter: 'Enter', Tab: 'Tab'
+  };
   if (named[code]) return named[code];
   return String(code).replace(/^Key/, '').replace(/^Digit/, '').replace(/^Numpad/, 'Num ');
 }
@@ -6774,8 +6776,8 @@ Use it in your own Babylon.js 9 project
        createCharacter(scene, { camera, preset: await (await fetch('character.preset.json')).json() })
 
 Mode: ${exportMode === 'runtime'
-    ? 'Runtime retargeting — character and animation files stay separate; animations are retargeted when the page loads.'
-    : 'Pre-merged GLB — animations are already retargeted into the character file.'}
+      ? 'Runtime retargeting — character and animation files stay separate; animations are retargeted when the page loads.'
+      : 'Pre-merged GLB — animations are already retargeted into the character file.'}
 `;
 }
 
