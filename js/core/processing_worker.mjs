@@ -32,9 +32,9 @@ parentPort.on('message', async ({ type, payload }) => {
     } else if (type === 'guessJoints') {
       result = { message: { kind: 'json', data: await guessJoints(payload.file, withProgress(payload.options)) }, transfer: [] };
     } else if (type === 'orient') {
-      const { buffer, orientation, placement } = await orientGLB(payload.file, withProgress(payload.options));
-      result = buffer ? binaryResult(buffer, { orientation, placement })
-        : { message: { kind: 'json', data: { orientation, placement } }, transfer: [] };
+      const { buffer, orientation, placement, bodyPlan } = await orientGLB(payload.file, withProgress(payload.options));
+      result = buffer ? binaryResult(buffer, { orientation, placement, bodyPlan })
+        : { message: { kind: 'json', data: { orientation, placement, bodyPlan } }, transfer: [] };
     } else if (type === 'autorig') {
       const report = {};
       result = binaryResult(await autoRigGLB(payload.file, { ...withProgress(payload.options), reportSink: report }), { report });

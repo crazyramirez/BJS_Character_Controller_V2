@@ -722,6 +722,31 @@ function staticRestOf(node) {
 }
 
 /**
+ * A clip the Motion Studio generated for this skeleton (extras.bjsMotion), bound
+ * to the character's joints by name: null unless every animated joint has a
+ * namesake with the same parent and rest transform.
+ */
+function nativeGroupClone(json, group, containerGroups, targetByName, targetRestOf, restStates) {
+  const animation = json && json.animations && json.animations[containerGroups.indexOf(group)];
+  if (!animation || !animation.extras || !animation.extras.bjsMotion || !group.targetedAnimations.length) return null;
+  const twins = new Map();
+  for (const { target } of group.targetedAnimations) {
+    if (twins.has(target)) continue;
+    const twin = targetByName.get(target.name), rest = restStates.get(target);
+    if (!twin || !rest || !rest.rotationQuaternion) return null;
+    if (!/^(hips|pelvis)$/i.test(target.name) && ((target.parent && target.parent.name) || '') !== ((twin.parent && twin.parent.name) || '')) return null;
+    const own = targetRestOf(twin), size = rest.position.length() || 1;
+    if (BABYLON.Vector3.Distance(rest.position, own.position) > 2e-3 * size) return null;
+    if (Math.abs(BABYLON.Quaternion.Dot(rest.rotationQuaternion, own.rotationQuaternion)) < 0.99999) return null;
+    if (BABYLON.Vector3.Distance(rest.scaling, own.scaling) > 2e-3) return null;
+    twins.set(target, twin);
+  }
+  const clone = new BABYLON.AnimationGroup(cleanAnimName(group.name), null);
+  for (const { target, animation: track } of group.targetedAnimations) clone.addTargetedAnimation(track.clone(), twins.get(target));
+  return clone;
+}
+
+/**
  * Retarget every clip of an AssetContainer onto `charRoot` (client side).
  * options: { json (GLB JSON for saved reference poses), groundContactTolerance,
  * fixGroundReference (default true), alignRestPose (default true) }.
@@ -774,6 +799,14 @@ function retargetAnimationGroupsClient(scene, charRoot, container, options = {})
   const groups = [];
   try {
     for (const sg of sourceGroups) {
+      // Clips generated for this very skeleton play exactly as they were made.
+      const native = nativeGroupClone(options.json, sg, container.animationGroups, targetByName, targetRestOf, restStates);
+      if (native) {
+        if (!scene.animationGroups.includes(native)) scene.addAnimationGroup(native);
+        report.native = (report.native || 0) + 1;
+        groups.push(native);
+        continue;
+      }
       // 1. Source reference pose (per clip: merged libraries may mix references).
       restStates.forEach((state, node) => restoreTRS(node, state));
       const reference = sourceReferencePose(options.json, sg, container.animationGroups);
@@ -2470,7 +2503,18 @@ class CharCtrl {
 
   // ── DUST PARTICLE SYSTEM ─────────────────────────────
   _setupDustParticles() {
-    const smokeTex = new BABYLON.Texture(this._dustTextureUrl || "assets/smoke.png", this.scene);
+    // Without the picture (it was not copied along) a soft puff is drawn instead
+    // of the engine's checkerboard for missing textures.
+    const smokeTex = new BABYLON.Texture(this._dustTextureUrl || "assets/smoke.png", this.scene, undefined, undefined, undefined, null, () => {
+      if (this.dustPS?.particleTexture !== smokeTex) return;
+      const size = 32, data = new Uint8Array(size * size * 4);
+      for (let i = 0; i < size * size; i++) {
+        const x = (i % size + 0.5) / size * 2 - 1, y = (Math.floor(i / size) + 0.5) / size * 2 - 1, soft = Math.max(0, 1 - Math.hypot(x, y));
+        data.fill(Math.round(255 * soft * soft), i * 4, i * 4 + 4);
+      }
+      this.dustPS.particleTexture = BABYLON.RawTexture.CreateRGBATexture(data, size, size, this.scene, false, false);
+      smokeTex.dispose();
+    });
 
     // Instantiate Particle System
     this.dustPS = new BABYLON.ParticleSystem("dustParticles", 300, this.scene);
@@ -3099,6 +3143,11 @@ class CharCtrl {
 
   _keyDown(code) {
     if (this._isInputBlocked()) return;
+    // Any action key leaves a looping custom action; its own key only stops it.
+    if (this._heldAction && Object.keys(this.keyBindings).some(action => this._matchesAction(code, action))) {
+      const held = this._endHeldAction();
+      if (held && this._matchesAction(code, held)) return;
+    }
     const inAction = this._isInAction();
 
     if (this._matchesAction(code, 'CROUCH')) {
@@ -3212,12 +3261,31 @@ class CharCtrl {
     }
   }
 
-  triggerAction(action, { blend = 0.25, speedRatio = 1 } = {}) {
+  /**
+   * Play a custom action. Clips named “…_Loop” (dances, sitting, carrying…)
+   * keep going until the character moves, jumps or the action is asked again;
+   * the rest play once. `loop` overrides the name.
+   */
+  triggerAction(action, { blend = 0.25, speedRatio = 1, loop = null } = {}) {
     if (!action || this._isInAction() || this.sitting || !this.anim.has(action)) return false;
+    const group = this.anim.g.get(action), looped = loop === null ? /_loop$/i.test(cleanAnimName(String((group && group.name) || '')).replace(new RegExp(`__${action}$`), '')) : !!loop;
     this._setState(action);
+    if (looped) {
+      this._heldAction = action;
+      return this.anim.play(action, true, blend, null, speedRatio);
+    }
     return this.anim.play(action, false, blend, () => {
       if (this.state === action) this._returnToLoco();
     }, speedRatio);
+  }
+
+  // Leave a looping custom action. Returns its name, null when none was on.
+  _endHeldAction(blend = 0.25) {
+    const held = this._heldAction;
+    this._heldAction = null;
+    if (!held || this.state !== held) return null;
+    this._returnToLoco(blend);
+    return held;
   }
 
   // ── ACTIONS ────────────────────────────────────────────
@@ -4083,6 +4151,7 @@ class CharCtrl {
     const isSprinting = this.sprinting;
     const inputMag = Math.min(1.0, Math.sqrt(inputX * inputX + inputZ * inputZ));
     const hasMove = inputMag > 0.15;
+    if (this._heldAction && (hasMove || !this.grounded || this.state !== this._heldAction)) this._endHeldAction();
 
     // Probing Ground via Raycasting (bypass when rising from a jump)
     const wasGrounded = this.grounded;
@@ -5667,9 +5736,45 @@ async function mergeCharacterOnServer(scene, cfg, setLoad) {
   return result;
 }
 
-function attachCharacterCameraFollow(scene, camera, charCtrl, playerCapsule) {
+/**
+ * Height above the capsule centre the camera looks at. People keep the usual
+ * 0.4 m; a hen or a giraffe is looked at where its own body is.
+ */
+function cameraLookOffset(bodyHeight) {
+  if (!(bodyHeight > 0) || !Number.isFinite(bodyHeight) || (bodyHeight > 1.2 && bodyHeight < 2.6)) return 0.4;
+  return Math.max(-0.85, Math.min(6, 0.76 * bodyHeight - 0.97));
+}
+
+/**
+ * World size of a loaded character as {x, y, z}. Mesh bounds are wrong in rigs
+ * whose armature carries a unit scale, so the bones have the last word.
+ */
+function characterSize(root, skeletons = []) {
+  const box = () => ({ min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] });
+  const grow = (b, p) => ['x', 'y', 'z'].forEach((k, i) => { b.min[i] = Math.min(b.min[i], p[k]); b.max[i] = Math.max(b.max[i], p[k]); });
+  const size = b => { const [x, y, z] = b.max.map((v, i) => Math.max(0, v - b.min[i])); return { x, y, z }; };
+  const mesh = box(), bones = box();
+  for (const m of root?.getChildMeshes?.(false) || []) {
+    if (!m.geometry || !m.getBoundingInfo) continue;
+    m.computeWorldMatrix(true);
+    const { minimumWorld, maximumWorld } = m.getBoundingInfo().boundingBox;
+    grow(mesh, minimumWorld);
+    grow(mesh, maximumWorld);
+  }
+  for (const node of skeletons.flatMap(s => s.bones.map(b => b.getTransformNode?.()))) {
+    if (!node) continue;
+    node.computeWorldMatrix(true);
+    grow(bones, node.getAbsolutePosition());
+  }
+  const a = size(mesh), b = size(bones), longest = s => Math.max(s.x, s.y, s.z);
+  if (!(longest(b) > 0)) return a;
+  const ratio = longest(a) / longest(b);
+  return ratio > 0.8 && ratio < 6 ? a : { x: b.x * 1.1, y: b.y * 1.15, z: b.z * 1.1 };
+}
+
+function attachCharacterCameraFollow(scene, camera, charCtrl, playerCapsule, bodyHeight) {
   const isMobileDev = typeof navigator !== 'undefined' && /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '');
-  const cameraYOffset = isMobileDev ? -0.25 : 0.4;
+  const cameraYOffset = cameraLookOffset(bodyHeight) - (isMobileDev ? 0.65 : 0);
   charCtrl._cameraFollowObserver = scene.onBeforeRenderObservable.add(() => {
     const dt = scene.getEngine().getDeltaTime() / 1000;
     const clampedDt = Math.max(0.001, Math.min(0.1, dt));
@@ -5851,7 +5956,7 @@ async function setupCharacter(scene, camera, usePhysics, options = {}) {
   report.mapping = animCtrl.mappingReport;
   animCtrl._warnMissingCoreSlots();
 
-  if (charCtrl._cameraControl) attachCharacterCameraFollow(scene, camera, charCtrl, playerCapsule);
+  if (charCtrl._cameraControl) attachCharacterCameraFollow(scene, camera, charCtrl, playerCapsule, characterSize(charRoot, res.skeletons).y);
 
   setLoad(100, 'Ready!');
   return { playerCapsule, charRoot, animCtrl, charCtrl, scene, report };
@@ -5988,6 +6093,8 @@ async function createCharacter(scene, opts = {}) {
   return Object.assign({}, result, { camera, usePhysics, dispose });
 }
 
+const BJSCamera = { cameraLookOffset, characterSize };
+
 const BJSRetarget = {
   canonicalBoneRole, readGlbJson, buildRetargetBoneMap, loadRetargetSource,
   retargetAnimationGroups: retargetAnimationGroupsClient,
@@ -6001,6 +6108,7 @@ if (typeof window !== 'undefined') {
   window.CharCtrl = CharCtrl;
   window.normBone = normBone;
   window.BJSRetarget = BJSRetarget;
+  window.BJSCamera = BJSCamera;
   window.cleanAnimName = cleanAnimName;
   window.lerp = lerp;
   window.lerpAngle = lerpAngle;

@@ -8,8 +8,10 @@
  *    build the skeleton at the given joint positions, compute proximity-based
  *    skin weights, and return a rigged GLB.
  *
- * Rig layouts: bodyPlan 'humanoid' (default) or 'quadruped' (horizontal spine,
- * four legs, Tail1-3); fingerCount 0|2|3|4|5 finger chains per hand.
+ * Rig layouts: bodyPlan 'humanoid' (default, fingerCount 0|2|3|4|5 finger chains
+ * per hand) or a creature plan — quadruped, bird, multiped, serpent, fish,
+ * object — whose joints come from the mesh itself (autorig_creature.mjs).
+ * 'auto' classifies the body first.
  *
  * The generated bones use plain Mixamo names (Hips, Spine, LeftArm, ...) so the
  * existing merge_api.mjs BONE_MAP retargeting works on the result unchanged.
@@ -21,6 +23,7 @@ import { prune, dequantize, convertPrimitiveToTriangles } from '@gltf-transform/
 import draco3d from 'draco3dgltf';
 import { detectHandFingers } from './autorig_hands.mjs';
 import { inferNumberedHumanoid } from './rig_topology.mjs';
+import { analyzeStructure, classifyBody, creatureHierarchy, guessCreatureOn, isCreatureJoint } from './autorig_creature.mjs';
 import { createHash } from 'node:crypto';
 
 let _io = null;
@@ -400,11 +403,12 @@ function selectBodyMeshes(doc, skinXforms = new Map(), options = {}, reportSink 
   } else if (entries.length <= 1) {
     for (const e of entries) keep.add(e.mesh);
   } else {
-    // Main body = densest tall mesh
+    // Main body = densest tall mesh. Animals are often kit-bashed from many
+    // meshes where a detailed head outweighs a plain torso: size counts first.
+    const creature = options.bodyPlan !== undefined && options.bodyPlan !== 'humanoid';
+    const mass = e => (creature ? Math.min(e.count, 400) * e.height * Math.sqrt(e.footprint) : e.count * e.height);
     let main = entries[0];
-    for (const e of entries) {
-      if (e.count * e.height > main.count * main.height) main = e;
-    }
+    for (const e of entries) if (mass(e) > mass(main)) main = e;
     // Fraction of [a,b] overlapping [c,d].
     const overlap1D = (a, b, c, d) => Math.max(0, Math.min(b, d) - Math.max(a, c));
     // Characters split into Body/Tops/Bottoms/Shoes (Fuse, Sketchfab, CC):
@@ -551,95 +555,135 @@ function detectForwardZ(doc, { min, max }, skinXforms = new Map(), bodyMeshes = 
 const YAW_MIN_CORRECTION = 4 * Math.PI / 180; // smaller turns are pose asymmetry
 const YAW_MIN_GAIN = 0.08;                    // symmetry gain over the current X axis
 
-// Fraction of occupied surface cells whose mirror (across the plane with
-// horizontal normal at `angle` from +X toward +Z) is also occupied.
-function mirrorSymmetryScore(pts, angle, minY, cell) {
-  const nx = Math.cos(angle), nz = Math.sin(angle);
-  const n = pts.length;
-  const us = new Float64Array(n), ws = new Float64Array(n);
-  let wSum = 0;
+// k-th smallest value (reorders the list).
+function selectNth(list, k) {
+  let lo = 0, hi = list.length - 1;
+  while (hi > lo) {
+    const pivot = list[(lo + hi) >> 1];
+    let i = lo, j = hi;
+    while (i <= j) {
+      while (list[i] < pivot) i++;
+      while (list[j] > pivot) j--;
+      if (i <= j) { const t = list[i]; list[i++] = list[j]; list[j--] = t; }
+    }
+    if (k <= j) hi = j; else if (k >= i) lo = i; else break;
+  }
+  return list[k];
+}
+
+// → score(angle): fraction of occupied surface cells whose mirror (across the
+// plane with horizontal normal at `angle` from +X toward +Z) is also occupied.
+function mirrorScorer(pts, minY, cell) {
+  const n = pts.length, m = n >> 1;
+  const X = new Float64Array(n), Z = new Float64Array(n), IY = new Int32Array(n);
+  let y1 = 0;
   for (let i = 0; i < n; i++) {
-    us[i] = pts[i][0] * nx + pts[i][2] * nz;
-    ws[i] = pts[i][2] * nx - pts[i][0] * nz;
-    wSum += ws[i];
+    X[i] = pts[i][0]; Z[i] = pts[i][2];
+    const iy = IY[i] = Math.max(0, Math.min(2047, Math.round((pts[i][1] - minY) / cell)));
+    if (iy > y1) y1 = iy;
   }
-  const sorted = Float64Array.from(us).sort(), m = n >> 1;
-  const uCenter = n % 2 ? sorted[m] : (sorted[m - 1] + sorted[m]) / 2, wCenter = wSum / n;
-  const clamp = v => Math.max(-1023, Math.min(1023, v));
-  const IU = new Int32Array(n), IW = new Int32Array(n), IY = new Int32Array(n);
-  let best = 0;
-  // Plane on a cell border (cell k mirrors to −1−k) or through a cell centre
-  // (k mirrors to −k): the true plane rarely falls on just one of them.
-  for (const centred of [0, 1]) {
-    let u0 = Infinity, u1 = -Infinity, w0 = Infinity, w1 = -Infinity, y1 = 0;
+  const us = new Float64Array(n), ws = new Float64Array(n), order = new Float64Array(n), IU = new Int32Array(n), IW = new Int32Array(n), K = new Int32Array(n);
+  const clamp = v => (v > 1023 ? 1023 : v < -1023 ? -1023 : v);
+  return angle => {
+    const nx = Math.cos(angle), nz = Math.sin(angle);
+    let wSum = 0;
     for (let i = 0; i < n; i++) {
-      const iu = IU[i] = clamp(Math.floor((us[i] - uCenter) / cell + 0.5 * centred));
+      us[i] = X[i] * nx + Z[i] * nz;
+      ws[i] = Z[i] * nx - X[i] * nz;
+      wSum += ws[i];
+    }
+    order.set(us);
+    const upper = selectNth(order, m);
+    let uCenter = upper;
+    if (n % 2 === 0) { let lower = -Infinity; for (let i = 0; i < m; i++) if (order[i] > lower) lower = order[i]; uCenter = (lower + upper) / 2; }
+    const wCenter = wSum / n;
+    let w0 = Infinity, w1 = -Infinity;
+    for (let i = 0; i < n; i++) {
       const iw = IW[i] = clamp(Math.round((ws[i] - wCenter) / cell));
-      const iy = IY[i] = Math.max(0, Math.min(2047, Math.round((pts[i][1] - minY) / cell)));
-      if (iu < u0) u0 = iu; if (iu > u1) u1 = iu; if (iw < w0) w0 = iw; if (iw > w1) w1 = iw; if (iy > y1) y1 = iy;
+      if (iw < w0) w0 = iw; if (iw > w1) w1 = iw;
     }
-    // Occupied cells on a dense grid (a Set of keys for far-flung outliers).
-    const du = u1 - u0 + 1, dw = w1 - w0 + 1, size = du * dw * (y1 + 1);
-    let occupied = 0, mirrored = 0;
-    if (size <= 32_000_000) {
-      if (mirrorGrid.length < size) mirrorGrid = new Uint8Array(size); else mirrorGrid.fill(0, 0, size);
-      const g = mirrorGrid, at = (iu, iw, iy) => ((iy * dw) + (iw - w0)) * du + (iu - u0);
-      for (let i = 0; i < n; i++) { const k = at(IU[i], IW[i], IY[i]); if (!g[k]) { g[k] = 1; occupied++; } }
-      const flip = centred ? 0 : -1;
+    let best = 0;
+    // Plane on a cell border (cell k mirrors to −1−k) or through a cell centre
+    // (k mirrors to −k): the true plane rarely falls on just one of them.
+    for (let centred = 0; centred < 2; centred++) {
+      let u0 = Infinity, u1 = -Infinity;
       for (let i = 0; i < n; i++) {
-        const k = at(IU[i], IW[i], IY[i]);
-        if (g[k] !== 1) continue;
-        g[k] = 2; // counted
-        const mu = flip - IU[i];
-        if (mu >= u0 && mu <= u1 && g[at(mu, IW[i], IY[i])]) mirrored++;
+        const iu = IU[i] = clamp(Math.floor((us[i] - uCenter) / cell + 0.5 * centred));
+        if (iu < u0) u0 = iu; if (iu > u1) u1 = iu;
       }
-    } else {
-      const key = (iu, iw, iy) => ((iu + 1024) * 2048 + (iw + 1024)) * 2048 + iy;
-      const cells = new Set();
-      for (let i = 0; i < n; i++) cells.add(key(IU[i], IW[i], IY[i]));
-      for (const k of cells) {
-        const iy = k % 2048, rest = (k - iy) / 2048;
-        const iw = rest % 2048 - 1024, iu = (rest - rest % 2048) / 2048 - 1024;
-        if (cells.has(key((centred ? 0 : -1) - iu, iw, iy))) mirrored++;
+      // Occupied cells on a dense grid (a Set of keys for far-flung outliers).
+      const du = u1 - u0 + 1, dw = w1 - w0 + 1, size = du * dw * (y1 + 1);
+      let occupied = 0, mirrored = 0;
+      if (size <= 32_000_000) {
+        if (mirrorGrid.length < size) mirrorGrid = new Uint8Array(size); else mirrorGrid.fill(0, 0, size);
+        const g = mirrorGrid;
+        for (let i = 0; i < n; i++) { const k = ((IY[i] * dw) + (IW[i] - w0)) * du + (IU[i] - u0); if (!g[k]) { g[k] = 1; K[occupied++] = i; } }
+        const flip = centred ? 0 : -1;
+        for (let c = 0; c < occupied; c++) {
+          const i = K[c], mu = flip - IU[i];
+          if (mu >= u0 && mu <= u1 && g[((IY[i] * dw) + (IW[i] - w0)) * du + (mu - u0)]) mirrored++;
+        }
+      } else {
+        const key = (iu, iw, iy) => ((iu + 1024) * 2048 + (iw + 1024)) * 2048 + iy;
+        const cells = new Set();
+        for (let i = 0; i < n; i++) cells.add(key(IU[i], IW[i], IY[i]));
+        for (const k of cells) {
+          const iy = k % 2048, rest = (k - iy) / 2048;
+          const iw = rest % 2048 - 1024, iu = (rest - rest % 2048) / 2048 - 1024;
+          if (cells.has(key((centred ? 0 : -1) - iu, iw, iy))) mirrored++;
+        }
+        occupied = cells.size;
       }
-      occupied = cells.size;
+      best = Math.max(best, mirrored / occupied);
     }
-    best = Math.max(best, mirrored / occupied);
-  }
-  return best;
+    return best;
+  };
 }
 let mirrorGrid = new Uint8Array(0);
 
 // Yaw that maps the body's lateral (mirror-normal) axis onto X, or 0 when the
 // mesh is already lateral along X or carries no clear symmetry.
-function detectMirrorYaw(pts, minY, height) {
+function detectMirrorYaw(pts, minY, height, { least = YAW_MIN_CORRECTION, snap = 2 * Math.PI / 180 } = {}) {
   const deg = Math.PI / 180;
   const cell = height / 56;
-  const score = angle => mirrorSymmetryScore(pts, angle, minY, cell);
+  const score = mirrorScorer(pts, minY, cell);
   let best = 0, bestScore = -1;
   for (let d = 0; d < 180; d += 4) {
     const s = score(d * deg);
     if (s > bestScore) { best = d * deg; bestScore = s; }
   }
-  for (const step of [1, 0.25]) {
-    const center = best;
-    for (let k = -3; k <= 3; k++) {
-      if (!k) continue;
-      const s = score(center + k * step * deg);
-      if (s > bestScore) { best = center + k * step * deg; bestScore = s; }
+  // Thin legs match only within a degree or so and can fall between two of
+  // those steps. A blurred copy has wide peaks: its best ones are tried too.
+  let wide = [];
+  if (bestScore < 0.8) {
+    const blurred = mirrorScorer(pts.length > 16000 ? pts.filter((_, i) => i % 3 === 0) : pts, minY, 2.6 * cell);
+    wide = Array.from({ length: 45 }, (_, i) => blurred(4 * i * deg));
+  }
+  const starts = wide.map((v, i) => [v, 4 * i * deg]).filter(([v], i) => v >= wide[(i + 44) % 45] && v >= wide[(i + 1) % 45])
+    .sort((a, b) => b[0] - a[0]).slice(0, 2).map(([, at]) => at).filter(at => Math.abs(at - best) > 0.5 * deg);
+  for (const start of [best, ...starts]) {
+    let own = start, ownScore = start === best ? bestScore : score(start);
+    for (const step of [1, 0.25]) {
+      const center = own;
+      for (let k = -3; k <= 3; k++) {
+        if (!k) continue;
+        const s = score(center + k * step * deg);
+        if (s > ownScore) { own = center + k * step * deg; ownScore = s; }
+      }
     }
+    if (ownScore > bestScore) { best = own; bestScore = ownScore; }
   }
   // The normal is an axis: fold into (−90°, 90°] and snap near-cardinal turns.
   let yaw = Math.atan2(Math.sin(2 * best), Math.cos(2 * best)) / 2;
   if (yaw <= -Math.PI / 2 + 1e-9) yaw += Math.PI;
-  for (const cardinal of [-90, 0, 90]) if (Math.abs(yaw - cardinal * deg) < 2 * deg) yaw = cardinal * deg;
+  for (const cardinal of [-90, 0, 90]) if (Math.abs(yaw - cardinal * deg) < snap) yaw = cardinal * deg;
   if (yaw === -Math.PI / 2) yaw = Math.PI / 2;
   const baseline = score(0);
   // Flat geometry (cards, planar test meshes) mirrors trivially across its own
   // plane; a body is always thick along its lateral axis.
   const spread = pts.map(p => p[0] * Math.cos(yaw) + p[2] * Math.sin(yaw)).sort((a, b) => a - b);
   const thick = spread[Math.floor(0.98 * (spread.length - 1))] - spread[Math.floor(0.02 * (spread.length - 1))] >= 0.05 * height;
-  const correct = thick && Math.abs(yaw) >= YAW_MIN_CORRECTION && bestScore - baseline >= YAW_MIN_GAIN;
+  const correct = thick && Math.abs(yaw) >= least && bestScore - baseline >= YAW_MIN_GAIN;
   return { yaw: correct ? yaw : 0, correct, score: bestScore, baseline };
 }
 
@@ -774,11 +818,14 @@ function detectUpAxis(pts) {
 function canonicalizeFacing(doc, skinXforms, bodyMeshes, options = {}) {
   const none = { applied: false, rotation: [0, 0, 0, 1], yawDegrees: 0, upAxis: '+Y' };
   if (options.autoOrient === false) return { ...none, reason: 'disabled' };
+  // A prop has no front: it stays the way it was made.
+  if (options.bodyPlan === 'object') return { ...none, reason: 'object' };
   let pts = collectWorldVertices(doc, skinXforms, bodyMeshes, 40000);
   if (pts.length < 64) return none;
   let rotation = [0, 0, 0, 1], upAxis = '+Y';
   const steps = []; // applied scene rotations, in order (cache replay)
-  if (options.bodyPlan !== 'quadruped') {
+  const creature = isCreaturePlan(options.bodyPlan);
+  if (!creature) {
     const lying = detectUpAxis(pts);
     if (lying) {
       rotateScene(doc, lying.q, skinXforms);
@@ -792,7 +839,7 @@ function canonicalizeFacing(doc, skinXforms, bodyMeshes, options = {}) {
   let minY = Infinity, maxY = -Infinity;
   for (const p of pts) { if (p[1] < minY) minY = p[1]; if (p[1] > maxY) maxY = p[1]; }
   if (!(maxY - minY > 0)) return none;
-  const mirror = detectMirrorYaw(pts, minY, maxY - minY);
+  const mirror = creature ? creatureYaw(pts, minY, maxY - minY) : detectMirrorYaw(pts, minY, maxY - minY);
   const symmetry = +mirror.score.toFixed(3), baseline = +mirror.baseline.toFixed(3);
   if (!mirror.correct && upAxis === '+Y') return { ...none, symmetry: baseline };
   let yaw = mirror.correct ? mirror.yaw : 0;
@@ -814,12 +861,17 @@ function canonicalizeFacing(doc, skinXforms, bodyMeshes, options = {}) {
   }
   // Lateral is X now; a mesh that is being turned anyway finishes the turn to
   // the +Z facing the controller and animation libraries expect.
-  if (detectForwardZ(doc, bounds, skinXforms, bodyMeshes) < 0) {
+  // Creatures find their head end from the whole body (guessCreature).
+  if (!creature && detectForwardZ(doc, bounds, skinXforms, bodyMeshes) < 0) {
     rotateScene(doc, yawQuat(Math.PI), skinXforms);
     steps.push(yawQuat(Math.PI));
     rotation = quatMul(yawQuat(Math.PI), rotation);
     yaw += Math.PI;
   }
+  return describeOrientation({ rotation, yaw, upAxis, symmetry, baseline, steps });
+}
+
+function describeOrientation({ rotation, yaw, upAxis, symmetry, baseline, steps }) {
   yaw = Math.atan2(Math.sin(yaw), Math.cos(yaw));
   const yawDegrees = +(yaw * 180 / Math.PI).toFixed(2);
   // Original facing = R⁻¹·(+Z). ASCII labels: sent as an HTTP header.
@@ -829,6 +881,91 @@ function canonicalizeFacing(doc, skinXforms, bodyMeshes, options = {}) {
     : `${(Math.atan2(f[0], f[2]) * 180 / Math.PI).toFixed(1)} deg from +Z`;
   console.log(`[autorig] Mesh faced ${facing}${upAxis !== '+Y' ? ` lying with up ${upAxis}` : ''} (mirror symmetry ${baseline} → ${symmetry}) — rotated upright facing +Z.`);
   return { applied: true, rotation, yawDegrees, facing, upAxis, symmetry, baseline, steps };
+}
+
+// Lateral axis of an animal. Low, long bodies need a grid that follows their
+// length, and a body posed off its mirror plane (a coiled snake, a turned
+// fish) is laid out along its longest horizontal axis instead.
+function creatureYaw(pts, minY, height) {
+  let x0 = 0, z0 = 0;
+  for (const p of pts) { x0 += p[0] / pts.length; z0 += p[2] / pts.length; }
+  let xx = 0, zz = 0, xz = 0, reach = 0;
+  for (const p of pts) {
+    const x = p[0] - x0, z = p[2] - z0;
+    xx += x * x; zz += z * z; xz += x * z; reach = Math.max(reach, Math.hypot(x, z));
+  }
+  // Slim legs side by side need the plane to within a degree.
+  const mirror = detectMirrorYaw(pts, minY, Math.max(height, reach), { least: Math.PI / 180, snap: 0.8 * Math.PI / 180 });
+  const middle = (xx + zz) / 2, spread = Math.hypot((xx - zz) / 2, xz);
+  const clear = mirror.correct && mirror.score > 0.4; // a body in curves has no mirror plane, only chance matches
+  if (clear || mirror.baseline > 0.62 || middle - spread <= 0 || (middle + spread) / (middle - spread) < 5) return mirror;
+  // Principal direction (x, z) = (sin a, cos a) turned onto Z.
+  const a = Math.atan2(2 * xz, zz - xx) / 2;
+  if (Math.abs(a) < YAW_MIN_CORRECTION) return { yaw: 0, correct: false, score: mirror.score, baseline: mirror.baseline };
+  return { yaw: -a, correct: true, score: mirror.score, baseline: mirror.baseline };
+}
+
+// Half turn of a voxel solid about the vertical axis through the origin.
+function turnVoxels(vox) {
+  const { nx, ny, nz, cell, origin } = vox, grid = new Uint8Array(vox.grid.length);
+  for (let z = 0; z < nz; z++) for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++) {
+    grid[nx - 1 - x + nx * (y + ny * (nz - 1 - z))] = vox.grid[x + nx * (y + ny * z)];
+  }
+  return { ...vox, grid, origin: [-(origin[0] + nx * cell), origin[1], -(origin[2] + nz * cell)] };
+}
+
+// Legs that brush each other or the belly look different on every voxel grid,
+// so two grids must agree on the plan; when they do not, more grids vote.
+function agreedPlan(classifyOn) {
+  const seen = [96, 72].map(classifyOn).filter(Boolean);
+  if (seen.length < 2 || (seen[0].plan === seen[1].plan && Math.max(seen[0].certainty, seen[1].certainty) > 0.6)) return seen.sort((a, b) => b.certainty - a.certainty)[0] || null;
+  for (const cells of [120, 84]) { const more = classifyOn(cells); if (more) seen.push(more); }
+  // Seeing limbs says more than not seeing them.
+  const votes = {}, weight = c => c.certainty * (c.plan === 'serpent' || c.plan === 'fish' || c.plan === 'object' ? 0.6 : 1);
+  for (const c of seen) votes[c.plan] = (votes[c.plan] || 0) + weight(c);
+  const plan = Object.keys(votes).reduce((a, c) => (votes[c] > votes[a] ? c : a));
+  const best = seen.filter(c => c.plan === plan).sort((a, b) => b.certainty - a.certainty)[0];
+  return { ...best, certainty: Math.min(best.certainty, 0.4 + 0.5 * votes[plan] / seen.reduce((a, c) => a + weight(c), 0)) };
+}
+
+/**
+ * Which body plan does the mesh have? Works on transformed copies, so the
+ * document keeps its frame. A lying person is stood up before deciding.
+ */
+function detectPlan(doc, skinXforms, options = {}) {
+  const parents = buildParentMap(doc), cache = new Map();
+  const classify = (selection, up = null) => {
+    const bodyMeshes = selectBodyMeshes(doc, skinXforms, { ...options, bodyPlan: selection });
+    let pts = collectWorldVertices(doc, skinXforms, bodyMeshes, 40000);
+    if (pts.length < 64) return null;
+    let rotation = [0, 0, 0, 1];
+    if (up) { rotation = up; const m = quatMatrix(up); pts = pts.map(p => transformPoint(m, p)); }
+    if (options.autoOrient !== false) {
+      let minY = Infinity, maxY = -Infinity;
+      for (const p of pts) { if (p[1] < minY) minY = p[1]; if (p[1] > maxY) maxY = p[1]; }
+      if (!(maxY - minY > 0)) return null;
+      const { yaw } = creatureYaw(pts, minY, maxY - minY);
+      if (yaw) rotation = quatMul(yawQuat(yaw), rotation);
+    }
+    const m = quatMatrix(rotation), transforms = new Map();
+    for (const node of doc.getRoot().listNodes()) {
+      if (node.getMesh()) transforms.set(node, mat4Mul(m, skinXforms.get(node) || worldMatrixOf(node, parents, cache)));
+    }
+    const bounds = computeWorldBounds(doc, transforms, bodyMeshes);
+    return agreedPlan(cells => {
+      const vox = voxelizeSolid(doc, transforms, bounds, cells, bodyMeshes), structure = vox && analyzeStructure(vox, bounds);
+      return structure && classifyBody(structure);
+    });
+  };
+  const seen = classify('auto');
+  if (!seen) return { plan: 'humanoid', certainty: 0, reason: 'too little geometry to tell' };
+  if (seen.plan !== 'humanoid' && seen.certainty < 0.9 && options.autoOrient !== false) {
+    const people = selectBodyMeshes(doc, skinXforms, { ...options, bodyPlan: 'humanoid' });
+    const lying = detectUpAxis(collectWorldVertices(doc, skinXforms, people, 40000));
+    const standing = lying && classify('humanoid', lying.q);
+    if (standing?.plan === 'humanoid' && standing.certainty >= 0.9) return standing;
+  }
+  return seen;
 }
 
 export function guessJointsFromBounds({ min, max }, forwardZ = 1) {
@@ -1359,17 +1496,17 @@ function voxelizeSolid(doc, skinXforms, bounds, N = 64, bodyMeshes = null) {
   const origin = [min[0] - 2 * cell, min[1] - 2 * cell, min[2] - 2 * cell];
   const grid = new Uint8Array(nx * ny * nz); // 0 empty, 1 solid, 2 outside
   const idxOf = (x, y, z) => x + nx * (y + ny * z);
-  const mark = (p) => {
-    const x = Math.floor((p[0] - origin[0]) / cell);
-    const y = Math.floor((p[1] - origin[1]) / cell);
-    const z = Math.floor((p[2] - origin[2]) / cell);
-    if (x >= 0 && y >= 0 && z >= 0 && x < nx && y < ny && z < nz) grid[idxOf(x, y, z)] = 1;
+  const [ox, oy, oz] = origin;
+  const mark = (px, py, pz) => {
+    const x = Math.floor((px - ox) / cell), y = Math.floor((py - oy) / cell), z = Math.floor((pz - oz) / cell);
+    if (x >= 0 && y >= 0 && z >= 0 && x < nx && y < ny && z < nz) grid[x + nx * (y + ny * z)] = 1;
   };
 
   // Rasterize triangle surfaces (subdivide until edges fit inside a voxel)
   const parentMap = buildParentMap(doc);
   const matCache = new Map();
-  const limit = cell * 0.85;
+  const limit2 = (cell * 0.85) ** 2;
+  let S = new Float64Array(9 * 64); // corners still to rasterize
   let budget = 4_000_000;
   let trianglesTotal = 0, trianglesDone = 0;
   for (const node of doc.getRoot().listNodes()) {
@@ -1385,26 +1522,32 @@ function voxelizeSolid(doc, skinXforms, bounds, N = 64, bodyMeshes = null) {
       trianglesTotal += triCount;
       // Float32 like the baked vertex data: the topology solid and the geodesic
       // solid (after the bake) are then the same grid and can be shared.
-      const vtx = (i) => transformPoint(world, [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]]).map(Math.fround);
+      const count = pos.length / 3, P = new Float32Array(pos.length);
+      for (let v = 0; v < count; v++) {
+        const x = pos[v * 3], y = pos[v * 3 + 1], z = pos[v * 3 + 2];
+        for (let k = 0; k < 3; k++) P[v * 3 + k] = world[k] * x + world[4 + k] * y + world[8 + k] * z + world[12 + k];
+      }
       for (let t = 0; t < triCount && budget > 0; t++) {
-        const a = vtx(ind ? ind[t * 3] : t * 3);
-        const b = vtx(ind ? ind[t * 3 + 1] : t * 3 + 1);
-        const c = vtx(ind ? ind[t * 3 + 2] : t * 3 + 2);
-        const stack = [[a, b, c]];
-        while (stack.length && budget-- > 0) {
-          const [p, q, r] = stack.pop();
-          mark(p); mark(q); mark(r);
-          const e0 = Math.hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2]);
-          const e1 = Math.hypot(r[0] - q[0], r[1] - q[1], r[2] - q[2]);
-          const e2 = Math.hypot(p[0] - r[0], p[1] - r[1], p[2] - r[2]);
-          if (Math.max(e0, e1, e2) > limit) {
-            const mpq = [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2, (p[2] + q[2]) / 2];
-            const mqr = [(q[0] + r[0]) / 2, (q[1] + r[1]) / 2, (q[2] + r[2]) / 2];
-            const mrp = [(r[0] + p[0]) / 2, (r[1] + p[1]) / 2, (r[2] + p[2]) / 2];
-            stack.push([p, mpq, mrp], [mpq, q, mqr], [mrp, mqr, r], [mpq, mqr, mrp]);
+        let top = 0;
+        for (let c = 0; c < 3; c++) { const v = 3 * (ind ? ind[t * 3 + c] : t * 3 + c); for (let k = 0; k < 3; k++) S[top++] = P[v + k]; }
+        while (top && budget-- > 0) {
+          const r2 = S[--top], r1 = S[--top], r0 = S[--top], q2 = S[--top], q1 = S[--top], q0 = S[--top], p2 = S[--top], p1 = S[--top], p0 = S[--top];
+          mark(p0, p1, p2); mark(q0, q1, q2); mark(r0, r1, r2);
+          const e0 = (q0 - p0) * (q0 - p0) + (q1 - p1) * (q1 - p1) + (q2 - p2) * (q2 - p2);
+          const e1 = (r0 - q0) * (r0 - q0) + (r1 - q1) * (r1 - q1) + (r2 - q2) * (r2 - q2);
+          const e2 = (p0 - r0) * (p0 - r0) + (p1 - r1) * (p1 - r1) + (p2 - r2) * (p2 - r2);
+          if (e0 > limit2 || e1 > limit2 || e2 > limit2) {
+            const a0 = (p0 + q0) / 2, a1 = (p1 + q1) / 2, a2 = (p2 + q2) / 2;
+            const b0 = (q0 + r0) / 2, b1 = (q1 + r1) / 2, b2 = (q2 + r2) / 2;
+            const c0 = (r0 + p0) / 2, c1 = (r1 + p1) / 2, c2 = (r2 + p2) / 2;
+            if (top + 36 > S.length) { const wider = new Float64Array(S.length * 2); wider.set(S); S = wider; }
+            S[top++] = p0; S[top++] = p1; S[top++] = p2; S[top++] = a0; S[top++] = a1; S[top++] = a2; S[top++] = c0; S[top++] = c1; S[top++] = c2;
+            S[top++] = a0; S[top++] = a1; S[top++] = a2; S[top++] = q0; S[top++] = q1; S[top++] = q2; S[top++] = b0; S[top++] = b1; S[top++] = b2;
+            S[top++] = c0; S[top++] = c1; S[top++] = c2; S[top++] = b0; S[top++] = b1; S[top++] = b2; S[top++] = r0; S[top++] = r1; S[top++] = r2;
+            S[top++] = a0; S[top++] = a1; S[top++] = a2; S[top++] = b0; S[top++] = b1; S[top++] = b2; S[top++] = c0; S[top++] = c1; S[top++] = c2;
           }
         }
-        if (!stack.length) trianglesDone++;
+        if (!top) trianglesDone++;
       }
     }
   }
@@ -1419,14 +1562,14 @@ function voxelizeSolid(doc, skinXforms, bounds, N = 64, bodyMeshes = null) {
   // rim of a hole (neck, eye socket) is curved and qualifies; the flat 1–2
   // cell gap between two parallel surfaces (feet, legs, arm/torso) has only
   // one solid neighbour per cell and is preserved.
-  const dil = Uint8Array.from(grid);
+  const dil = grid.slice(), nxy = nx * ny;
   for (let pass = 0; pass < 2; pass++) {
-    const src = Uint8Array.from(dil);
-    for (let z = 1; z < nz - 1; z++) for (let y = 1; y < ny - 1; y++) for (let x = 1; x < nx - 1; x++) {
-      const i = idxOf(x, y, z);
-      if (src[i]) continue;
-      const n = src[i - 1] + src[i + 1] + src[i - nx] + src[i + nx] + src[i - nx * ny] + src[i + nx * ny];
-      if (n >= 2) dil[i] = 1;
+    const src = dil.slice();
+    for (let z = 1; z < nz - 1; z++) for (let y = 1; y < ny - 1; y++) {
+      const row = nx * (y + ny * z);
+      for (let i = row + 1, end = row + nx - 1; i < end; i++) {
+        if (!src[i] && src[i - 1] + src[i + 1] + src[i - nx] + src[i + nx] + src[i - nxy] + src[i + nxy] >= 2) dil[i] = 1;
+      }
     }
   }
   const outside = new Uint8Array(grid.length);
@@ -1469,24 +1612,27 @@ function voxelizeSolid(doc, skinXforms, bounds, N = 64, bodyMeshes = null) {
   return { grid, nx, ny, nz, origin, cell, solid, idxOf, truncated: rasterized < 1, rasterized };
 }
 
+function neighbours26({ nx, ny }) {
+  const list = new Int32Array(26);
+  let n = 0;
+  for (let dz = -1; dz <= 1; dz++) for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) if (dx || dy || dz) list[n++] = dx + nx * (dy + ny * dz);
+  return list;
+}
+
 // Multi-source BFS over solid voxels (26-conn); returns Int32 distances (-1
 // unreachable) and parent pointers for path reconstruction.
 function voxelBFS(vox, sources) {
-  const { grid, nx, ny, nz } = vox;
+  const { grid } = vox, around = neighbours26(vox);
   const dist = new Int32Array(grid.length).fill(-1);
   const parent = new Int32Array(grid.length).fill(-1);
   const queue = new Int32Array(vox.solid + 1);
   let qh = 0, qt = 0;
   for (const s of sources) if (grid[s] === 1 && dist[s] < 0) { dist[s] = 0; queue[qt++] = s; }
   while (qh < qt) {
-    const i = queue[qh++];
-    const x = i % nx, y = ((i / nx) | 0) % ny, z = (i / (nx * ny)) | 0;
-    for (let dz = -1; dz <= 1; dz++) for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-      if (!dx && !dy && !dz) continue;
-      const X = x + dx, Y = y + dy, Z = z + dz;
-      if (X < 0 || Y < 0 || Z < 0 || X >= nx || Y >= ny || Z >= nz) continue;
-      const j = X + nx * (Y + ny * Z);
-      if (grid[j] === 1 && dist[j] < 0) { dist[j] = dist[i] + 1; parent[j] = i; queue[qt++] = j; }
+    const i = queue[qh++], next = dist[i] + 1;
+    for (let k = 0; k < 26; k++) { // the solid never touches the border of its grid
+      const j = i + around[k];
+      if (grid[j] === 1 && dist[j] < 0) { dist[j] = next; parent[j] = i; queue[qt++] = j; }
     }
   }
   return { dist, parent };
@@ -2046,7 +2192,7 @@ function applySeedChainAliases(worldByNorm, seeded) {
 // Feet on y = 0 and the pelvis over the origin (like Mixamo exports: a
 // standing pelvis sits 2.5% of the height in front of the ankles), so the
 // controller's root sits under the character. Translates the scene roots.
-function groundAndCenter(doc, bodyMeshes) {
+function groundAndCenter(doc, bodyMeshes, center = null) {
   const parents = buildParentMap(doc), cache = new Map();
   let minY = Infinity, maxY = -Infinity;
   for (const node of doc.getRoot().listNodes()) {
@@ -2065,6 +2211,17 @@ function groundAndCenter(doc, bodyMeshes) {
   }
   const H = maxY - minY;
   if (!(H > 0)) return { applied: false };
+  const place = (cx, cz, size) => {
+    if (Math.max(Math.abs(cx), Math.abs(minY), Math.abs(cz)) < 0.005 * size) return { applied: false };
+    const offset = [-cx, -minY, -cz];
+    for (const node of doc.getRoot().listNodes()) {
+      if (parents.has(node)) continue;
+      const t = node.getTranslation();
+      node.setTranslation([t[0] + offset[0], t[1] + offset[1], t[2] + offset[2]]);
+    }
+    return { applied: true, offset: offset.map(v => +v.toFixed(5)), height: +H.toFixed(5) };
+  };
+  if (center) return place(center[0], center[2], H);
   const pts = collectWorldVertices(doc, new Map(), bodyMeshes, 60000);
   const cx = median(pts.map(p => p[0]));
   const min = [Infinity, minY, Infinity], max = [-Infinity, maxY, -Infinity];
@@ -2081,14 +2238,7 @@ function groundAndCenter(doc, bodyMeshes) {
   const cz = ankles.every(z => z !== null)
     ? (ankles[0] + ankles[1]) / 2 + forward * 0.025 * H
     : median((feet.length >= 16 ? feet : pts).map(p => p[2]));
-  if (Math.max(Math.abs(cx), Math.abs(minY), Math.abs(cz)) < 0.005 * H) return { applied: false };
-  const offset = [-cx, -minY, -cz];
-  for (const node of doc.getRoot().listNodes()) {
-    if (parents.has(node)) continue;
-    const t = node.getTranslation();
-    node.setTranslation([t[0] + offset[0], t[1] + offset[1], t[2] + offset[2]]);
-  }
-  return { applied: true, offset: offset.map(v => +v.toFixed(5)), height: +H.toFixed(5) };
+  return place(cx, cz, H);
 }
 
 // ── Shared analysis front half ───────────────────────────────────────────────
@@ -2120,12 +2270,68 @@ function analysisFront(doc, skinXforms, options, selectionReport, cached, progre
 // fingerSides(guess) picks the hands to analyze (default both).
 function analyzeJoints(doc, skinXforms, front, layout, options, { topology = 'always', ctx = {}, fingerSides = null, progress } = {}) {
   progress?.('analyze', 0.12);
+  if (isCreaturePlan(layout.bodyPlan)) return analyzeCreatureJoints(doc, skinXforms, front, layout, options, ctx);
   const guess = guessJointsAuto(doc, skinXforms, front.bounds, front.forwardZ, front.bodyMeshes, layout.bodyPlan, { topology, ctx });
   if (guess.method === 'slicing' && options.symmetrize === true) symmetrizeGuess(guess.joints);
   progress?.('fingers', 0.2);
   fitFingerJoints(doc, skinXforms, front.bodyMeshes, guess, front.forwardZ, layout, fingerSides ? fingerSides(guess) : undefined);
-  if (layout.bodyPlan === 'quadruped') addTailJoints(guess.joints, guess.height);
   return guess;
+}
+
+const NO_FINGERS = { status: 'disabled', detectedCount: 0, method: 'none', reason: 'This body plan has no hands.' };
+
+// Creature joints from the voxel solid. A body whose head points to -Z is
+// turned here, so every creature rig comes out facing +Z.
+const HEAD_NAMES = /(^|[^a-z])(head|face|beak|snout|muzzle|nose|jaw|mouth|teeth|tongue|eyes?|cabeza|cara|pico|hocico|nariz|boca|ojos?)([^a-z]|$)/i;
+const TAIL_NAMES = /(^|[^a-z])(tail|rump|cola|rabo)([^a-z]|$)/i;
+
+// Parts called “head”, “beak”, “tail”… settle which end is the front: −1…1.
+function namedFront(doc, skinXforms, bounds) {
+  const middle = (bounds.min[2] + bounds.max[2]) / 2, half = Math.max((bounds.max[2] - bounds.min[2]) / 2, 1e-6);
+  let sum = 0, count = 0;
+  for (const node of doc.getRoot().listNodes()) {
+    const mesh = node.getMesh();
+    if (!mesh || node.getSkin()) continue;
+    const label = `${node.getName()} ${mesh.getName()}`.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' '), side = HEAD_NAMES.test(label) ? 1 : TAIL_NAMES.test(label) ? -1 : 0;
+    if (!side) continue;
+    const points = collectWorldVertices(doc, skinXforms, new Set([mesh]), 400);
+    if (!points.length) continue;
+    const z = points.reduce((a, p) => a + p[2], 0) / points.length;
+    sum += side * Math.sign(z - middle) * Math.min(1, Math.abs(z - middle) / (0.25 * half)); count++;
+  }
+  return count ? sum / count : 0;
+}
+
+function analyzeCreatureJoints(doc, skinXforms, front, layout, options, ctx) {
+  const vox = ctx.vox || voxelizeSolid(doc, skinXforms, front.bounds, 96, front.bodyMeshes);
+  const solid = cells => (cells === 96 ? vox : voxelizeSolid(doc, skinXforms, front.bounds, cells, front.bodyMeshes));
+  const found = guessCreatureOn(solid, front.bounds, layout.bodyPlan, { named: namedFront(doc, skinXforms, front.bounds) });
+  ctx.vox = vox;
+  const common = { fingerDetection: { Left: { ...NO_FINGERS }, Right: { ...NO_FINGERS } }, fingerTips: null };
+  if (!found || found.unresolved) {
+    if (layout.bodyPlan !== 'quadruped') {
+      throw new Error(`Could not find a ${BODY_PLANS[layout.bodyPlan].label.toLowerCase()} in this mesh${found?.reason ? `: ${found.reason}` : ''}. Try Body plan “Automatic”.`);
+    }
+    // Four legs were asked for but not found: estimated proportions.
+    const guess = guessQuadrupedFromBounds(front.bounds, front.forwardZ);
+    addTailJoints(guess.joints, guess.height);
+    return { ...guess, ...common };
+  }
+  let { joints } = found;
+  if (found.forward < 0 && options.autoOrient !== false) {
+    const half = yawQuat(Math.PI), previous = front.orientation;
+    rotateScene(doc, half, skinXforms);
+    front.orientation = describeOrientation({ rotation: quatMul(half, previous.rotation), upAxis: previous.upAxis || '+Y',
+      yaw: (previous.yawDegrees || 0) * Math.PI / 180 + Math.PI, symmetry: previous.symmetry, baseline: previous.baseline, steps: [...(previous.steps || []), half] });
+    const { min, max } = front.bounds;
+    front.bounds = { min: [-max[0], min[1], -max[2]], max: [-min[0], max[1], -min[2]] };
+    joints = Object.fromEntries(Object.entries(joints).map(([n, p]) => [n, [-p[0], p[1], -p[2]]]));
+    ctx.vox = turnVoxels(vox);
+  }
+  front.forwardZ = found.forward < 0 && options.autoOrient === false ? -1 : 1;
+  const { plan, detectedPlan, confidence, certainty, reason, notes, weak, scale, facing } = found;
+  return { joints, height: front.bounds.max[1] - front.bounds.min[1], scale, bounds: front.bounds, method: 'creature', ...common,
+    creature: { plan, detectedPlan, confidence, certainty, reason, notes, weak, facingCertainty: +facing.certainty.toFixed(2) } };
 }
 
 function cacheEntry(doc, front, selectionReport, guess, ctx) {
@@ -2139,6 +2345,20 @@ function cacheEntry(doc, front, selectionReport, guess, ctx) {
     ctx: { vox: ctx.vox || null, agreement: ctx.agreement || null, topoConfidence: ctx.topoConfidence ?? null,
       topologyRan: !!ctx.topologyRan, topoPlausible: ctx.topoPlausible ?? null },
   };
+}
+
+// Rotate the whole scene about the vertical axis (root transforms only).
+function turnScene(doc, degrees) {
+  const half = degrees * Math.PI / 360, q = [0, Math.sin(half), 0, Math.cos(half)];
+  for (const scene of doc.getRoot().listScenes()) {
+    for (const node of scene.listChildren()) {
+      const [x, y, z] = node.getTranslation(), cos = Math.cos(half * 2), sin = Math.sin(half * 2);
+      node.setTranslation([x * cos + z * sin, y, z * cos - x * sin]);
+      const [bx, by, bz, bw] = node.getRotation(), [, ay, , aw] = q;
+      node.setRotation([aw * bx + ay * bz, aw * by + ay * bw, aw * bz - ay * bx, aw * bw - ay * by]);
+    }
+  }
+  return { applied: true, yawDegrees: degrees, facing: 'as asked', upAxis: 'Y', symmetry: null, baseline: null };
 }
 
 /**
@@ -2155,44 +2375,85 @@ export async function orientGLB(buffer, options = {}) {
   const doc = await io.readBinary(new Uint8Array(buffer));
   const root = doc.getRoot();
   if (root.listSkins().length) { progress('write', 1); return { buffer: null, orientation: { applied: false, reason: 'rigged' } }; }
-  progress('select', 0.1);
+  progress('select', 0.05);
+  // What kind of body is it? The plan decides how "front" is found, and the
+  // caller gets it to pick the rig layout without another analysis.
+  const requested = options.bodyPlan && options.bodyPlan !== 'auto' ? { plan: resolveBodyPlan(options.bodyPlan), certainty: 1, reason: 'requested' } : null;
+  let body = requested;
+  if (!body) {
+    try { body = detectPlan(doc, new Map(), options); }
+    catch (_) { body = { plan: 'humanoid', certainty: 0, reason: 'the geometry could not be analyzed' }; } // strips, points…
+  }
+  options = { ...options, bodyPlan: body.plan };
+  const bodyPlan = { plan: body.plan, certainty: +body.certainty.toFixed(2), reason: body.reason };
+  progress('orient', 0.35);
   const bodyMeshes = selectBodyMeshes(doc, new Map(), options);
-  progress('orient', 0.25);
-  const { applied, yawDegrees, facing, upAxis, symmetry, baseline } = canonicalizeFacing(doc, new Map(), bodyMeshes, options);
+  // `turn` (degrees about the vertical) replaces the automatic facing: the
+  // person looking at the model knows better where its front is.
+  const front = { bodyMeshes, orientation: Number.isFinite(options.turn) ? turnScene(doc, options.turn) : canonicalizeFacing(doc, new Map(), bodyMeshes, options), forwardZ: 1 };
+  progress('analyze', 0.6);
+  let center = null;
+  if (isCreaturePlan(body.plan)) {
+    front.bounds = computeWorldBounds(doc, new Map(), bodyMeshes);
+    try {
+      const { joints } = analyzeCreatureJoints(doc, new Map(), front, { bodyPlan: body.plan }, options, {});
+      // Stand over the origin with the middle of the trunk.
+      if (body.plan === 'quadruped' || body.plan === 'multiped') center = joints.Hips.map((v, k) => (v + joints.Spine2[k]) / 2);
+      else if (body.plan === 'bird') center = joints.Hips;
+    } catch (_) { /* placed by its bounds */ }
+    center ||= front.bounds.min.map((v, k) => (v + front.bounds.max[k]) / 2);
+  }
+  const { applied, yawDegrees, facing, upAxis, symmetry, baseline } = front.orientation;
   progress('analyze', 0.7);
-  const placement = options.ground === false ? { applied: false } : groundAndCenter(doc, bodyMeshes);
+  const placement = options.ground === false ? { applied: false } : groundAndCenter(doc, bodyMeshes, center);
   const orientation = applied ? { applied, yawDegrees, facing, upAxis, symmetry, baseline } : { applied, yawDegrees, symmetry };
-  if (!applied && !placement.applied) { progress('write', 1); return { buffer: null, orientation, placement }; }
+  if (!applied && !placement.applied) { progress('write', 1); return { buffer: null, orientation, placement, bodyPlan }; }
   progress('write', 0.85);
   root.listExtensionsUsed().find(ext => ext.extensionName === 'KHR_draco_mesh_compression')?.dispose();
   const out = await io.writeBinary(doc);
   progress('write', 1);
-  return { buffer: out, orientation, placement };
+  return { buffer: out, orientation, placement, bodyPlan };
 }
 
 export async function guessJoints(buffer, options = {}) {
   const progress = progressReporter(options);
-  const layout = buildRigLayout(options);
+  if (options.bodyPlan !== 'auto') resolveBodyPlan(options.bodyPlan);
   const io = await getIO();
   const bytes = new Uint8Array(buffer);
   const doc = await io.readBinary(bytes);
-  // Skinless inputs share the cached canonical analysis with autoRigGLB.
-  const cacheKey = doc.getRoot().listSkins().length ? null : analysisKey(bytes, options, layout);
-  const cached = analysisCacheGet(cacheKey);
   await prepareRigGeometry(doc);
   materializePosedSkins(doc);
   const skinXf = skinWorldXforms(doc);
+  let detected = null;
+  if (options.bodyPlan === 'auto') {
+    detected = existingCreaturePlan(doc) || detectPlan(doc, skinXf, options);
+    options = { ...options, bodyPlan: detected.plan };
+  }
+  let layout = buildRigLayout(options);
+  // Skinless inputs share the cached canonical analysis with autoRigGLB.
+  const cacheKey = doc.getRoot().listSkins().length ? null : analysisKey(bytes, options, layout);
+  const cached = analysisCacheGet(cacheKey);
   const selectionReport = {};
   // Analyzed in the canonical frame (lateral X, facing ±Z); results are mapped
   // back so markers land on the mesh exactly as the caller displays it.
   const front = analysisFront(doc, skinXf, options, selectionReport, cached, progress);
-  const { bodyMeshes, orientation, bounds, inputBounds, forwardZ: fwd } = front;
+  const { inputBounds } = front;
   const ctx = cached ? { ...cached.ctx } : {};
+  const creature = isCreaturePlan(layout.bodyPlan);
   const guess = cached ? structuredClone(cached.guess) : analyzeJoints(doc, skinXf, front, layout, options, { ctx, progress });
   if (!cached && cacheKey) analysisCachePut(cacheKey, cacheEntry(doc, front, selectionReport, guess, ctx));
+  const { orientation, bounds } = front; // a creature may have been turned
   progress('validate', 0.85);
   // Existing skeleton (re-rig): seed markers from current bind pose where names match
-  if (doc.getRoot().listSkins().length > 0) {
+  if (creature && doc.getRoot().listSkins().length > 0) {
+    // One of our creature rigs: its joints are the markers, one to one.
+    const existing = creatureSkinJoints(doc);
+    if (Object.hasOwn(existing, 'Hips') && Object.hasOwn(existing, 'Head')) {
+      guess.jointSources = Object.fromEntries(Object.keys(existing).map(name => [name, existing[name].getName()]));
+      guess.joints = Object.fromEntries(Object.entries(existing).map(([name, node]) => [name, node.getWorldTranslation()]));
+      guess.reRig = true;
+    }
+  } else if (doc.getRoot().listSkins().length > 0) {
     const seeded = seedJointsFromSkins(doc);
     guess.jointSources = Object.fromEntries([...canonicalSkinJoints(doc)]
       .filter(([name]) => layout.order.includes(name)).map(([name, node]) => [name, node.getName()]));
@@ -2236,13 +2497,17 @@ export async function guessJoints(buffer, options = {}) {
     }
     guess.reRig = true;
   }
-  // A body clearly longer than it is tall is almost certainly a quadruped —
-  // surface the hint so the UI can nudge the user to the Animal body plan.
-  if (layout.bodyPlan === 'humanoid') {
+  // A body clearly longer than it is tall is hardly a person: classify it, so
+  // the UI can nudge the user to the right body plan.
+  if (layout.bodyPlan === 'humanoid' && !detected) {
     const spanY = bounds.max[1] - bounds.min[1];
     const spanH = Math.max(bounds.max[0] - bounds.min[0], bounds.max[2] - bounds.min[2]);
-    if (spanH > 1.25 * spanY) guess.suggestedBodyPlan = 'quadruped';
+    if (spanH > 1.25 * spanY) {
+      const other = detectPlan(doc, skinXf, options).plan;
+      guess.suggestedBodyPlan = other === 'humanoid' ? 'quadruped' : other;
+    }
   }
+  if (creature) layout = buildRigLayout({ ...options, joints: guess.joints });
   // Drop joints the requested layout doesn't include (e.g. fingers beyond the
   // selected count seeded from an existing rig).
   for (const name of Object.keys(guess.joints)) {
@@ -2250,7 +2515,9 @@ export async function guessJoints(buffer, options = {}) {
   }
   validateJointLayout(guess.joints, guess.height, { layout, allowCollapsed: !!guess.reRig });
   guess.bodyPlan = layout.bodyPlan;
-  guess.fingerCount = resolveFingerCount(options.fingerCount);
+  guess.fingerCount = creature ? 0 : resolveFingerCount(options.fingerCount);
+  if (detected) guess.detectedBodyPlan = { plan: detected.plan, certainty: +detected.certainty.toFixed(2), reason: detected.reason };
+  guess.hierarchy = layout.hierarchy;
   guess.supportedSkeletonPresets = Object.entries(SKELETON_PRESETS).map(([id, preset]) => ({
     id,
     label: preset.label,
@@ -2271,7 +2538,7 @@ export async function guessJoints(buffer, options = {}) {
     vox = null;
   }
   const truncated = !!ctx.vox?.truncated;
-  if (guess.suggestedBodyPlan) globalReasons.push('The body is longer than it is tall: consider the quadruped body plan.');
+  if (guess.suggestedBodyPlan) globalReasons.push(`The body is longer than it is tall: consider the ${guess.suggestedBodyPlan} body plan.`);
   const assessment = assessJoints({ joints: guess.joints, order: layout.order, guess, ctx, vox,
     outsideBounds: guess.diagnostics.outsideBounds, globalReasons, globalFactor: truncated ? 0.92 : 1,
     deformingFingers: layout.fingers.length ? ['Left', 'Right'].filter(side => ['detected', 'existing'].includes(hands[side]?.status)) : [] });
@@ -2290,6 +2557,23 @@ export async function guessJoints(buffer, options = {}) {
   guess.orientation = { applied, yawDegrees, facing, upAxis, symmetry, baseline };
   progress('validate', 1);
   return guess;
+}
+
+// Joints of a skin this module generated for a creature (canonical extras).
+function creatureSkinJoints(doc) {
+  const out = {};
+  for (const joint of doc.getRoot().listSkins().flatMap(s => s.listJoints())) {
+    const name = joint.getExtras()?.bjsCanonical;
+    if (typeof name === 'string' && isCreatureJoint(name)) out[name] ??= joint;
+  }
+  return out;
+}
+function existingCreaturePlan(doc) {
+  for (const skin of doc.getRoot().listSkins()) {
+    const plan = skin.getExtras()?.bjsBodyPlan;
+    if (typeof plan === 'string' && Object.hasOwn(BODY_PLANS, plan)) return { plan, certainty: 1, reason: 'the existing rig' };
+  }
+  return null;
 }
 
 // Keep authored joint axes and local scales when adjusting positions. Decomposing
@@ -2319,7 +2603,7 @@ function adjustExistingRig(doc, targetJoints = {}) {
       accessor ? accessor.getElement(i, []) : MAT4_IDENTITY));
     return { skin, joints, palettes };
   });
-  const canonToNode = canonicalSkinJoints(doc);
+  const canonToNode = existingCreaturePlan(doc) ? new Map(Object.entries(creatureSkinJoints(doc))) : canonicalSkinJoints(doc);
   const targets = new Map();
   const ignoredJoints = [];
   for (const [name, position] of Object.entries(targetJoints)) {
@@ -2483,8 +2767,14 @@ function resolveFingerCount(v) {
 
 export const BODY_PLANS = Object.freeze({
   humanoid: Object.freeze({ label: 'Humanoid (biped)' }),
-  quadruped: Object.freeze({ label: 'Animal (quadruped)' }),
+  quadruped: Object.freeze({ label: 'Four-legged animal' }),
+  bird: Object.freeze({ label: 'Bird / two-legged creature' }),
+  multiped: Object.freeze({ label: 'Insect, spider, crab' }),
+  serpent: Object.freeze({ label: 'Snake, worm' }),
+  fish: Object.freeze({ label: 'Fish, swimmer' }),
+  object: Object.freeze({ label: 'Object, prop' }),
 });
+const isCreaturePlan = plan => plan !== undefined && plan !== 'humanoid' && plan !== 'auto';
 function resolveBodyPlan(id = 'humanoid') {
   if (typeof id !== 'string' || !Object.hasOwn(BODY_PLANS, id)) {
     throw new Error(`Unknown body plan "${String(id)}". Supported: ${Object.keys(BODY_PLANS).join(', ')}.`);
@@ -2506,12 +2796,18 @@ function fingerHierarchy(fingers) {
 
 /** Rig layout for a body plan + finger count: hierarchy, joint order, and which
  *  joints are body (always skin-weighted) vs fingers (opt-in weighting). */
-export function buildRigLayout({ bodyPlan = 'humanoid', fingerCount = 5 } = {}) {
+export function buildRigLayout({ bodyPlan = 'humanoid', fingerCount = 5, joints = null } = {}) {
   const plan = resolveBodyPlan(bodyPlan);
+  // Creatures: the joints found on the mesh (or the edited markers) are the
+  // layout. Without them only the default four-legged set can be described.
+  if (isCreaturePlan(plan)) {
+    const names = joints && Object.hasOwn(joints, 'Hips') ? creatureHierarchy(joints)
+      : (h => ({ hierarchy: h, order: Object.keys(h) }))({ ...BODY_HIERARCHY, ...TAIL_HIERARCHY });
+    return { bodyPlan: plan, fingers: [], ...names, bodyOrder: names.order.slice() };
+  }
   const fingers = FINGER_SETS[resolveFingerCount(fingerCount)];
   const hierarchy = {
     ...BODY_HIERARCHY,
-    ...(plan === 'quadruped' ? TAIL_HIERARCHY : {}),
     ...fingerHierarchy(fingers),
   };
   const order = Object.keys(hierarchy);
@@ -2685,6 +2981,7 @@ function assessJoints({ joints, order, guess = null, fingerDetection = guess?.fi
     if (guess?.jointSources?.[name]) base = 0.95;
     else if (method === 'slicing') base = guess.landmarks ? 0.9 : 0.75;
     else if (method === 'topology') base = 0.55 + 0.35 * Math.max(0, Math.min(1, ((ctx.topoConfidence ?? 0.6) - 0.6) / 0.4));
+    else if (method === 'creature') base = guess.creature.weak?.includes(name) ? 0.6 : 0.6 + 0.35 * guess.creature.confidence;
     else if (method === 'bounds' || method === 'quadruped-bounds') base = 0.3;
     conf[name] = base * globalFactor;
   }
@@ -2711,7 +3008,7 @@ function assessJoints({ joints, order, guess = null, fingerDetection = guess?.fi
   }
   for (const name of outsideBounds) lower(name, 0.2, `${name} is outside the body bounds.`);
   // Markers must sit inside the body volume (fingers: their own checks).
-  if (vox) {
+  if (vox && guess?.creature?.plan !== 'object') {
     for (const name of order) {
       if (FINGER_JOINT.test(name) || !joints[name] || imported(name)) continue;
       const d = voxelDistance(vox, joints[name]);
@@ -2892,10 +3189,10 @@ function exportedJointName(presetId, preset, canonical) {
     if (presetId === 'unity') return `${twist[1]}LowerArmTwist`;
     return canonical;
   }
-  const tail = /^Tail([123])$/.exec(canonical);
+  const tail = /^Tail(\d+)$/.exec(canonical);
   if (tail) {
-    if (presetId === 'unreal') return `tail_0${tail[1]}`;
-    if (presetId === 'blender') return `tail.00${tail[1]}`;
+    if (presetId === 'unreal') return `tail_${tail[1].padStart(2, '0')}`;
+    if (presetId === 'blender') return `tail.${tail[1].padStart(3, '0')}`;
     return canonical;
   }
   const m = /^(Left|Right)Hand(Thumb|Index|Middle|Ring|Pinky)([123])$/.exec(canonical);
@@ -2912,7 +3209,7 @@ export function validateJointLayout(joints, height, {
   if (!joints || typeof joints !== 'object' || Array.isArray(joints)) throw new Error('joints must be an object.');
   if (!Number.isFinite(height) || height <= 1e-6) throw new Error('Character bounds have zero or invalid height.');
   for (const [name, value] of Object.entries(joints)) {
-    if (!Object.hasOwn(FULL_HIERARCHY, name)) throw new Error(`Unknown autorig joint "${name}".`);
+    if (!Object.hasOwn(FULL_HIERARCHY, name) && !isCreatureJoint(name)) throw new Error(`Unknown autorig joint "${name}".`);
     if (!Array.isArray(value) || value.length !== 3 || value.some(v => !Number.isFinite(v))) {
       throw new Error(`Joint "${name}" must be an array of 3 finite numbers.`);
     }
@@ -3004,6 +3301,73 @@ function boneSegments(joints, H) {
   return segments;
 }
 
+// How far from its leg bones the skin of a leg can be: from the thickness just
+// above the paw, and never less than a fair share of the bone's own length.
+function legFlesh(parts, joints, order, segments) {
+  const reach = new Float64Array(order.length).fill(Infinity);
+  for (const side of ['Left', 'Right']) for (const chain of [['UpLeg', 'Leg', 'Foot', 'ToeBase'], ['Arm', 'ForeArm', 'Hand']]) {
+    const bones = chain.map(n => order.indexOf(side + n)).filter(b => b >= 0);
+    if (bones.length < 3) continue;
+    const [a, e] = segments[bones[2]], thickness = [], others = segments.map((q, b) => [q, b]).filter(([, b]) => /(Foot|Hand|ToeBase)$/.test(order[b]) && !bones.includes(b));
+    for (const { positions, count } of parts) for (let v = 0, step = Math.max(1, Math.floor(count / 20000)); v < count; v += step) {
+      const p = [positions[v * 3], positions[v * 3 + 1], positions[v * 3 + 2]];
+      if (p[1] > 0.8 * a[1]) continue;
+      const d = distPointSegment(p, a, e);
+      if (others.every(([q]) => distPointSegment(p, q[0], q[1]) > d)) thickness.push(d);
+    }
+    if (thickness.length < 6) continue;
+    const r = median(thickness), length = b => vec3Length(vec3Subtract(segments[b][1], segments[b][0]));
+    reach[bones[0]] = Math.max(3 * r, 0.9 * length(bones[0]));
+    reach[bones[1]] = Math.max(2.2 * r, 0.5 * length(bones[1]));
+    for (const b of bones.slice(2)) reach[b] = Math.max(2.4 * r, 0.8 * length(b));
+  }
+  return reach;
+}
+
+// Creature bones: each joint owns the span to the next joint of its chain, and
+// chain ends reach to the tip of the skin they carry (muzzle, paw, wing tip),
+// measured on the vertices closest to them.
+const CHAIN_NEXT = { Hips: ['Spine'], Shoulder: ['Arm'], Arm: ['ForeArm'], ForeArm: ['Hand'], UpLeg: ['Leg'], Leg: ['Foot'], Foot: ['ToeBase'] };
+function creatureSegments(rigLayout, joints, H, vertices) {
+  const { hierarchy, order } = rigLayout, children = new Map(order.map(n => [n, []]));
+  for (const n of order) if (hierarchy[n]) children.get(hierarchy[n]).push(n);
+  const segments = {}, ends = [];
+  for (const name of order) {
+    const kids = children.get(name), side = /^(Left|Right)/.exec(name)?.[0] || '';
+    const numbered = /^(.*?)(\d+)$/.exec(name);
+    const wanted = [...(CHAIN_NEXT[name.slice(side.length)] || []).map(n => side + n), numbered && `${numbered[1]}${Number(numbered[2]) + 1}`,
+      name === 'Spine' || name === 'Neck' ? `${name}1` : null];
+    // Core chain: the last spine joint carries the neck, the last neck joint the head.
+    const next = wanted.find(n => kids.includes(n)) || kids.find(n => n === 'Neck' || n === 'Head');
+    if (next) { segments[name] = [joints[name], joints[next]]; continue; }
+    const parent = hierarchy[name];
+    const d = parent ? vec3Normalize(vec3Subtract(joints[name], joints[parent])) : [0, 1, 0];
+    segments[name] = [joints[name], joints[name].map((v, k) => v + d[k] * 0.05 * H)];
+    ends.push({ name, reach: [], direction: d });
+  }
+  const list = order.map(n => segments[n]), endOf = new Map(ends.map(e => [order.indexOf(e.name), e]));
+  for (const p of vertices) {
+    let best = -1, distance = Infinity;
+    for (let b = 0; b < list.length; b++) {
+      const d = distPointSegment(p, list[b][0], list[b][1]);
+      if (d < distance) { distance = d; best = b; }
+    }
+    endOf.get(best)?.reach.push(p);
+  }
+  for (const e of ends) {
+    if (e.reach.length < 4) continue;
+    const from = joints[e.name];
+    const far = e.reach.map(p => [vec3Length(vec3Subtract(p, from)), p]).filter(([, p]) => {
+      const d = vec3Subtract(p, from); // tips lie ahead, not back over the parent bone
+      return d[0] * e.direction[0] + d[1] * e.direction[1] + d[2] * e.direction[2] > -0.25 * vec3Length(d);
+    }).sort((a, b) => b[0] - a[0]);
+    if (!far.length) continue;
+    const tip = centroidOf(far.slice(0, Math.max(1, Math.ceil(far.length * 0.12))).map(([, p]) => p));
+    if (vec3Length(vec3Subtract(tip, from)) > 0.02 * H) segments[e.name] = [from, tip];
+  }
+  return segments;
+}
+
 function distPointSegment(p, a, b) {
   const ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
   const ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
@@ -3014,6 +3378,21 @@ function distPointSegment(p, a, b) {
   const dy = p[1] - (a[1] + ab[1] * t);
   const dz = p[2] - (a[2] + ab[2] * t);
   return Math.sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+// The same for a list of segments: → (index, x, y, z) => distance.
+function segmentDistances(list) {
+  const S = Float64Array.from(list.flatMap(([a, b]) => {
+    const ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    return [...a, ...ab, ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2]];
+  }));
+  return (i, x, y, z) => {
+    const o = i * 7, a0 = S[o], a1 = S[o + 1], a2 = S[o + 2], b0 = S[o + 3], b1 = S[o + 4], b2 = S[o + 5], length2 = S[o + 6];
+    let t = length2 > 0 ? ((x - a0) * b0 + (y - a1) * b1 + (z - a2) * b2) / length2 : 0;
+    t = t > 0 ? (t < 1 ? t : 1) : 0;
+    const dx = x - (a0 + b0 * t), dy = y - (a1 + b1 * t), dz = z - (a2 + b2 * t);
+    return Math.sqrt(dx * dx + dy * dy + dz * dz);
+  };
 }
 
 // Verify the actual exported palette and every vertex, not just ideal marker
@@ -3033,19 +3412,21 @@ export function validateRestSkin(doc, height) {
       if (!weights || !indices || weights.getCount() !== pos.getCount() || indices.getCount() !== pos.getCount()) {
         throw new Error('Rig validation failed: missing or incomplete vertex weights.');
       }
-      for (let v = 0; v < pos.getCount(); v++) {
-        const p = pos.getElement(v, []), w = weights.getElement(v, []), j = indices.getElement(v, []);
-        const rendered = [0, 0, 0];
-        let total = 0;
+      const p = [0, 0, 0], w = [0, 0, 0, 0], j = [0, 0, 0, 0], count = pos.getCount();
+      for (let v = 0; v < count; v++) {
+        pos.getElement(v, p); weights.getElement(v, w); indices.getElement(v, j);
+        let total = 0, x = 0, y = 0, z = 0;
         for (let k = 0; k < 4; k++) {
-          if (!Number.isFinite(w[k]) || w[k] < 0 || !Number.isInteger(j[k]) || !palette[j[k]]) {
+          const m = palette[j[k]];
+          if (!Number.isFinite(w[k]) || w[k] < 0 || !Number.isInteger(j[k]) || !m) {
             throw new Error(`Rig validation failed: invalid influence at vertex ${v}.`);
           }
           total += w[k];
-          const q = transformPoint(palette[j[k]], p);
-          for (let a = 0; a < 3; a++) rendered[a] += w[k] * q[a];
+          x += w[k] * (m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12]);
+          y += w[k] * (m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13]);
+          z += w[k] * (m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]);
         }
-        const error = vec3Length(vec3Subtract(rendered, p));
+        const error = Math.hypot(x - p[0], y - p[1], z - p[2]);
         if (!Number.isFinite(error)) throw new Error(`Rig validation failed: invalid rest position at vertex ${v}.`);
         maxError = Math.max(maxError, error);
         maxWeightError = Math.max(maxWeightError, Math.abs(total - 1));
@@ -3138,13 +3519,60 @@ function stressPoses(joints, order, { forward, left, fingerSides = [], twist = f
   return poses.filter(p => Object.keys(p.rotations).length);
 }
 
+// The same idea for animals: a long stride, a crouch, the neck to the ground,
+// a turning spine, a swinging tail and beating wings.
+function creatureStressPoses(joints, order, { forward, left }) {
+  const up = vec3Normalize(vec3Cross(forward, left)), pitch = left; // +pitch: forward → down
+  const has = name => order.includes(name) && joints[name];
+  const chain = pattern => order.filter(n => pattern.test(n));
+  const share = (names, axis, total) => Object.fromEntries(names.map(n => [n, rotationMatrix(axis, total * DEG / names.length)]));
+  const poses = [];
+  const stride = {}, crouch = {};
+  for (const side of ['Left', 'Right']) {
+    const s = side === 'Left' ? 1 : -1;
+    // Hind and front limbs that stand under the body swing about the lateral axis.
+    for (const [a, b, c, phase] of [['UpLeg', 'Leg', 'Foot', 1], ['Arm', 'ForeArm', 'Hand', -1]]) {
+      const [A, B, C] = [a, b, c].map(n => side + n);
+      if (!has(A) || !has(B) || !has(C)) continue;
+      const d = vec3Normalize(vec3Subtract(joints[C], joints[A]));
+      if (vec3Dot(d, up) > -0.6) continue; // a wing or an arm, not a leg
+      const bend = vec3Dot(vec3Subtract(joints[B], joints[A]), forward) - vec3Dot(d, forward) * vec3Dot(vec3Subtract(joints[B], joints[A]), d) >= 0 ? 1 : -1;
+      stride[A] = rotationMatrix(pitch, 35 * s * phase * DEG);
+      crouch[A] = rotationMatrix(pitch, -40 * bend * DEG);
+      crouch[B] = rotationMatrix(pitch, 75 * bend * DEG);
+      crouch[C] = rotationMatrix(pitch, -35 * bend * DEG);
+    }
+  }
+  for (const n of chain(/Leg\d+_1$/)) {
+    const s = n.startsWith('Left') ? 1 : -1;
+    stride[n] = rotationMatrix(up, 25 * s * DEG);
+    crouch[n] = rotationMatrix(forward, 20 * s * DEG);
+    const knee = n.replace(/1$/, '2');
+    if (has(knee)) crouch[knee] = rotationMatrix(forward, -40 * s * DEG);
+  }
+  poses.push({ name: 'stride', label: 'long stride', allow: [1.8, 5], rotations: stride });
+  poses.push({ name: 'crouch', label: 'crouch', allow: [2.0, 8], rotations: crouch });
+  poses.push({ name: 'neckDown', label: 'head lowered 50°', allow: [1.7, 4], rotations: share(chain(/^(Neck\d*|Head)$/), pitch, 50) });
+  poses.push({ name: 'bodyTurn', label: 'body turned 40°', allow: [1.6, 3], rotations: share(chain(/^Spine\d*$/), up, 40) });
+  poses.push({ name: 'tailSwing', label: 'tail swung 60°', allow: [1.7, 4], rotations: share(chain(/^Tail\d+$/), up, 60) });
+  const beat = {};
+  for (const side of ['Left', 'Right']) {
+    const s = side === 'Left' ? 1 : -1;
+    const root = has(`${side}Wing1`) ? `${side}Wing1` : has(`${side}Arm`) && !stride[`${side}Arm`] ? `${side}Arm` : null;
+    if (root) beat[root] = rotationMatrix(forward, 45 * s * DEG);
+    for (const fin of chain(new RegExp(`^${side}Fin\\d+_1$`))) beat[fin] = rotationMatrix(forward, 30 * s * DEG);
+  }
+  poses.push({ name: 'wingBeat', label: 'wings or fins beating', allow: [1.8, 5], rotations: beat });
+  return poses.filter(p => Object.keys(p.rotations).length);
+}
+
 const regionOf = name => /^(Left|Right)Hand(Thumb|Index|Middle|Ring|Pinky)\d$/.test(name)
   ? `${name.startsWith('Left') ? 'Left' : 'Right'}HandFingers` : name;
 
 export function deformationStressTest({ parts, order, hierarchy, joints, height: H, forward = [0, 0, 1], left = [1, 0, 0],
-  fingerSides = [], twist = false, maxTriangles = 60000 }) {
+  fingerSides = [], twist = false, creature = false, maxTriangles = 60000 }) {
   const t0 = Date.now();
-  const poses = stressPoses(joints, order, { forward: vec3Normalize(forward), left: vec3Normalize(left), fingerSides, twist });
+  const poses = (creature ? creatureStressPoses : stressPoses)(joints, order, { forward: vec3Normalize(forward), left: vec3Normalize(left), fingerSides, twist });
   const stressJoints = [...new Set(poses.flatMap(p => Object.keys(p.rotations)))];
   const stressPos = stressJoints.map(n => joints[n]);
   const capOf = stressJoints.map(n => /Hand(Thumb|Index|Middle|Ring|Pinky)/.test(n) ? 0.03 * H : 0.15 * H);
@@ -3182,7 +3610,12 @@ export function deformationStressTest({ parts, order, hierarchy, joints, height:
     return out;
   };
   const apply = (m, x) => [m[0] * x[0] + m[1] * x[1] + m[2] * x[2] + m[3], m[4] * x[0] + m[5] * x[1] + m[6] * x[2] + m[7], m[8] * x[0] + m[9] * x[1] + m[10] * x[2] + m[11]];
-  const applyLinear = (m, x) => [m[0] * x[0] + m[1] * x[1] + m[2] * x[2], m[4] * x[0] + m[5] * x[1] + m[6] * x[2], m[8] * x[0] + m[9] * x[1] + m[10] * x[2]];
+  const regionNames = stressJoints.map(regionOf), corner = [0, 0, 0];
+  const rest = new Float64Array(9), posed = new Float64Array(9), n0 = new Float64Array(3), n1 = new Float64Array(3), mats = [0, 1, 2].map(() => new Float64Array(12));
+  const normalOf = (t, out) => {
+    const ax = t[3] - t[0], ay = t[4] - t[1], az = t[5] - t[2], bx = t[6] - t[0], by = t[7] - t[1], bz = t[8] - t[2];
+    out[0] = ay * bz - az * by; out[1] = az * bx - ax * bz; out[2] = ax * by - ay * bx;
+  };
   const regions = {};
   const report = [];
   for (const pose of poses) {
@@ -3207,24 +3640,39 @@ export function deformationStressTest({ parts, order, hierarchy, joints, height:
     for (const [pi, a, b, c, j] of tris) {
       if (!active.has(j)) continue;
       const p = parts[pi];
-      const rest = [vertexOf(p, a), vertexOf(p, b), vertexOf(p, c)];
-      const mats = [lbs(G, p, a), lbs(G, p, b), lbs(G, p, c)];
-      const posed = rest.map((x, k) => apply(mats[k], x));
-      const key = regionOf(stressJoints[j]);
+      const key = regionNames[j];
       let s = stats.get(key);
       if (!s) stats.set(key, s = { ratios: [], tris: 0, inverted: 0, collapsed: 0 });
       s.tris++;
-      for (let e = 0; e < 3; e++) {
-        const l0 = vec3Length(vec3Subtract(rest[(e + 1) % 3], rest[e])), l1 = vec3Length(vec3Subtract(posed[(e + 1) % 3], posed[e]));
-        if (l0 > 1e-9 * H) s.ratios.push(l1 / l0);
+      corner[0] = a; corner[1] = b; corner[2] = c;
+      for (let k = 0; k < 3; k++) {
+        const v = corner[k], x = p.positions[v * 3], y = p.positions[v * 3 + 1], z = p.positions[v * 3 + 2], m = mats[k];
+        m.fill(0);
+        for (let i = 0; i < 4; i++) {
+          const w = p.weights[v * 4 + i];
+          if (!(w > 0)) continue;
+          const g = G[p.joints[v * 4 + i]];
+          for (let e = 0; e < 12; e++) m[e] += w * g[e];
+        }
+        rest[k * 3] = x; rest[k * 3 + 1] = y; rest[k * 3 + 2] = z;
+        for (let r = 0; r < 3; r++) posed[k * 3 + r] = m[r * 4] * x + m[r * 4 + 1] * y + m[r * 4 + 2] * z + m[r * 4 + 3];
       }
-      const n0 = vec3Cross(vec3Subtract(rest[1], rest[0]), vec3Subtract(rest[2], rest[0]));
-      const n1 = vec3Cross(vec3Subtract(posed[1], posed[0]), vec3Subtract(posed[2], posed[0]));
-      const a0 = vec3Length(n0);
+      for (let e = 0; e < 9; e += 3) {
+        const n = (e + 3) % 9;
+        const l0 = Math.hypot(rest[n] - rest[e], rest[n + 1] - rest[e + 1], rest[n + 2] - rest[e + 2]);
+        if (l0 > 1e-9 * H) s.ratios.push(Math.hypot(posed[n] - posed[e], posed[n + 1] - posed[e + 1], posed[n + 2] - posed[e + 2]) / l0);
+      }
+      normalOf(rest, n0); normalOf(posed, n1);
+      const a0 = Math.hypot(n0[0], n0[1], n0[2]);
       if (!(a0 > 1e-12 * H * H)) continue;
-      const blend = mats[0].map((v, i) => (v + mats[1][i] + mats[2][i]) / 3);
-      if (vec3Length(n1) < 0.1 * a0) s.collapsed++;
-      else if (vec3Dot(n1, applyLinear(blend, n0)) < 0) s.inverted++;
+      if (Math.hypot(n1[0], n1[1], n1[2]) < 0.1 * a0) { s.collapsed++; continue; }
+      let facing = 0;
+      for (let r = 0; r < 3; r++) {
+        let turned = 0;
+        for (let k = 0; k < 3; k++) { const e = r * 4 + k, m = (mats[0][e] + mats[1][e] + mats[2][e]) / 3; turned += m * n0[k]; }
+        facing += n1[r] * turned;
+      }
+      if (facing < 0) s.inverted++;
     }
     // Candy wrapper: worst forearm cross-section radius kept under the twist.
     let candy = null;
@@ -3458,6 +3906,44 @@ function smoothSparseWeights(field, adjacency, iters, lambda) {
     cols.copyWithin(v * slots, r * slots, (r + 1) * slots);
     vals.copyWithin(v * slots, r * slots, (r + 1) * slots);
   }
+}
+
+// A limb modelled as its own piece (a wing, a leg, a tail pushed into the
+// body) moves on its own: pieces that only brush against it let go of it.
+// `limbOf` gives each column its limb, `anchor` the column that takes over.
+function releasePieces(field, adjacency, limbOf, anchor, twin) {
+  const { repOf, start, neighbors, count } = adjacency, { cols, vals, slots } = field, limbs = anchor.length;
+  const root = new Int32Array(count).map((_, v) => v);
+  const find = v => { while (root[v] !== v) { root[v] = root[root[v]]; v = root[v]; } return v; };
+  for (let v = 0; v < count; v++) {
+    if (repOf[v] !== v) { root[find(v)] = find(repOf[v]); continue; }
+    for (let i = start[v]; i < start[v + 1]; i++) { const a = find(v), b = find(neighbors[i]); if (a !== b) root[a] = b; }
+  }
+  const pieceOf = new Int32Array(count), ids = new Map();
+  for (let v = 0; v < count; v++) { const k = find(v); if (!ids.has(k)) ids.set(k, ids.size); pieceOf[v] = ids.get(k); }
+  if (ids.size < 2) return 0;
+  const share = new Float64Array(ids.size * limbs), size = new Float64Array(ids.size);
+  for (let v = 0; v < count; v++) {
+    size[pieceOf[v]]++;
+    for (let k = v * slots; k < (v + 1) * slots; k++) if (vals[k] > 0 && limbOf[cols[k]] >= 0) share[pieceOf[v] * limbs + limbOf[cols[k]]] += vals[k];
+  }
+  const own = new Float64Array(limbs), all = new Float64Array(limbs);
+  for (let i = 0; i < ids.size; i++) for (let l = 0; l < limbs; l++) { const w = share[i * limbs + l]; all[l] += w; if (w > 0.6 * size[i]) own[l] += w; }
+  // A piece shared by both sides (a belly plate) belongs to the body.
+  const brushes = (piece, l) => { const w = share[piece * limbs + l]; return w < 0.25 * size[piece] || (twin[l] >= 0 && w < 0.6 * size[piece] && share[piece * limbs + twin[l]] > 0.3 * w); };
+  let released = 0;
+  for (let v = 0; v < count; v++) {
+    const piece = pieceOf[v];
+    let changed = false;
+    for (let k = v * slots; k < (v + 1) * slots; k++) {
+      let b = cols[k]; const w = vals[k], l = w > 0 ? limbOf[b] : -1;
+      if (l >= 0 && own[l] > 0.6 * all[l] && brushes(piece, l)) { b = anchor[l]; changed = true; }
+      if (w > 0) sparseAdd(field, b, w);
+    }
+    if (changed) { released++; sparseFlush(field, cols, vals, v); }
+    else { for (let i = 0; i < field.touchedCount; i++) field.acc[field.touched[i]] = 0; field.touchedCount = 0; }
+  }
+  return released;
 }
 
 // ── Main: rig a skinless GLB ─────────────────────────────────────────────────
@@ -3703,15 +4189,26 @@ function buildGeodesicDistances(doc, bounds, bodyMeshes, bakedMeshes, boneSegs, 
     return [...seeds];
   };
 
-  const fields = new Uint16Array(solidCount * nB).fill(GEO_UNREACHED);
+  // One neighbour table serves the wave of every bone.
+  const around = neighbours26(vox), near = new Int32Array(solidCount * 27);
+  for (let i = 0, c = 0; i < grid.length; i++) {
+    if (grid[i] !== 1) continue;
+    let e = c++ * 27;
+    for (let k = 0; k < 26; k++) { const n = compact[i + around[k]]; if (n >= 0) near[e++] = n; }
+    near[e] = -1; // end of the list
+  }
+  const fields = new Uint16Array(solidCount * nB).fill(GEO_UNREACHED), dist = new Uint16Array(solidCount), queue = new Int32Array(solidCount);
   for (let b = 0; b < nB; b++) {
-    const seeds = [...new Set(boneSegs[b].flatMap(segmentSeeds))];
-    if (!seeds.length) continue;
-    const { dist } = voxelBFS(vox, seeds);
-    for (let i = 0; i < grid.length; i++) {
-      const c = compact[i];
-      if (c >= 0 && dist[i] >= 0) fields[c * nB + b] = Math.min(dist[i], GEO_UNREACHED - 1);
+    const seeds = new Set(boneSegs[b].flatMap(segmentSeeds));
+    if (!seeds.size) continue;
+    dist.fill(GEO_UNREACHED);
+    let head = 0, tail = 0;
+    for (const s of seeds) { dist[compact[s]] = 0; queue[tail++] = compact[s]; }
+    while (head < tail) {
+      const c = queue[head++], next = Math.min(dist[c] + 1, GEO_UNREACHED - 1);
+      for (let e = c * 27, n = near[e]; n >= 0; n = near[++e]) if (dist[n] === GEO_UNREACHED) { dist[n] = next; queue[tail++] = n; }
     }
+    for (let c = 0, o = b; c < solidCount; c++, o += nB) fields[o] = dist[c];
   }
   console.log(`[autorig] Geodesic weight fields ready (${(100 * mapped / totalVerts).toFixed(0)}% voxel coverage).`);
   // Geodesic distance from vertex v of `prim` to bone b, or 0 (no data).
@@ -3789,7 +4286,12 @@ export async function autoRigGLB(buffer, options = {}) {
   const arrivedSkinned = root.listSkins().length > 0;
   const presetId = options.skeletonPreset || 'mixamo';
   const preset = resolveSkeletonPreset(presetId);
-  const layout = buildRigLayout(options);
+  if (options.bodyPlan === 'auto') {
+    const xf = skinWorldXforms(doc);
+    options = { ...options, bodyPlan: (existingCreaturePlan(doc) || detectPlan(doc, xf, options)).plan };
+  }
+  let layout = buildRigLayout(options);
+  const creature = isCreaturePlan(layout.bodyPlan);
 
   // Already rigged → ADJUST the existing skeleton instead of rebuilding it.
   // Keeps hierarchy, bind orientations, extra bones (fingers/twist) and the
@@ -3834,9 +4336,9 @@ export async function autoRigGLB(buffer, options = {}) {
   const cacheKey = arrivedSkinned ? null : analysisKey(bytes, options, layout);
   const cached = analysisCacheGet(cacheKey);
   const front = analysisFront(doc, previouslySkinned, options, selectionReport, cached, progress, false);
-  const { bodyMeshes, orientation, bounds, forwardZ } = front;
-  const markerJoints = options.joints ? rotateJoints(options.joints, orientation.rotation) : null;
-  sourceJoints = rotateJoints(sourceJoints, orientation.rotation);
+  const { bodyMeshes } = front;
+  let markerJoints = options.joints ? rotateJoints(options.joints, front.orientation.rotation) : null;
+  sourceJoints = rotateJoints(sourceJoints, front.orientation.rotation);
   // A complete marker set leaves the detectors only two jobs: the topology
   // pass where it can change the method and scale (non-standard poses), and
   // the finger analysis of hands still on the analyzed wrist (automatic
@@ -3855,12 +4357,18 @@ export async function autoRigGLB(buffer, options = {}) {
     });
     if (!markersComplete) analysisCachePut(cacheKey, cacheEntry(doc, front, selectionReport, guess, ctx));
   }
+  const { orientation, bounds, forwardZ } = front;
+  if (creature && options.joints) markerJoints = rotateJoints(options.joints, orientation.rotation);
   validateJointLayout(markerJoints || {}, guess.height, { partial: true });
-  const joints = { ...guess.joints, ...sourceJoints, ...(markerJoints || {}) };
+  // Creature markers are the whole layout: a chain removed in the editor stays removed.
+  const joints = creature && markerJoints?.Hips && markerJoints.Head ? { ...markerJoints }
+    : { ...guess.joints, ...sourceJoints, ...(markerJoints || {}) };
+  if (creature) layout = buildRigLayout({ ...options, joints });
   for (const name of Object.keys(joints)) {
     if (!layout.order.includes(name)) delete joints[name];
   }
-  const H = guess.height;
+  // Weighting distances follow the body size, not the height of a low creature.
+  const H = creature ? guess.scale || guess.height : guess.height;
   // Optional forearm twist bones (humanoid only): positions derive from the
   // FINAL forearm/hand placement (markers included), never from raw guesses.
   const rigLayout = (options.twistBones === true && layout.bodyPlan === 'humanoid')
@@ -3874,14 +4382,14 @@ export async function autoRigGLB(buffer, options = {}) {
   // animations retarget mirrored and the arms cross — swap the labels (positions
   // stay, names trade places). Forward comes from the toe markers (user-placed),
   // falling back to the mesh heuristic.
-  const toeFwd = ((joints.LeftToeBase[2] - joints.LeftFoot[2]) +
+  const toeFwd = creature ? forwardZ : ((joints.LeftToeBase[2] - joints.LeftFoot[2]) +
     (joints.RightToeBase[2] - joints.RightFoot[2])) / 2;
   const fwdSign = toeFwd !== 0 ? Math.sign(toeFwd) : forwardZ;
-  const leftSide = Math.sign(joints.LeftArm[0] - joints.RightArm[0]) || 1;
+  const leftSide = creature ? fwdSign : Math.sign(joints.LeftArm[0] - joints.RightArm[0]) || 1;
   // Topology guesses assign Left/Right from the detected body frame — the
   // toe-direction heuristic is meaningless in arbitrary poses, skip the swap.
   // Quadruped bounds layouts already place Left/Right from forwardZ.
-  if (!options.joints && !Object.keys(sourceJoints).length && guess.method !== 'topology' && guess.method !== 'quadruped-bounds' && leftSide !== fwdSign) {
+  if (!creature && !options.joints && !Object.keys(sourceJoints).length && guess.method !== 'topology' && leftSide !== fwdSign) {
     for (const name of Object.keys(joints)) {
       if (!name.startsWith('Left')) continue;
       const twin = 'Right' + name.slice(4);
@@ -4063,6 +4571,7 @@ export async function autoRigGLB(buffer, options = {}) {
   const skin = doc.createSkin(`AutoRigSkin_${options.skeletonPreset || 'mixamo'}`).setInverseBindMatrices(ibmAcc);
   rigLayout.order.forEach(name => skin.addJoint(jointNodes.get(name)));
   skin.setSkeleton(jointNodes.get('Hips'));
+  skin.setExtras({ bjsBodyPlan: layout.bodyPlan });
 
   // ── 4. Proximity skin weights ──────────────────────────────────────────────
   // Distance to bone segment, d^-6 falloff, top-4, with two hardening rules:
@@ -4072,7 +4581,8 @@ export async function autoRigGLB(buffer, options = {}) {
   //  b) side gate: Left*/Right* limb bones cannot influence vertices clearly on
   //     the opposite side of the body midline (inner thighs / cross-body bleed),
   //     with a small blend zone around the centerline.
-  const segments = boneSegments(joints, H);
+  const segments = creature ? creatureSegments(rigLayout, joints, H, collectWorldVertices(doc, new Map(meshNodes.map(node => [node, MAT4_IDENTITY])), bodyMeshes, 24000))
+    : boneSegments(joints, H);
   // Automatic weighting only includes hands resolved from actual branches and
   // still near their analyzed positions (a symmetrized wrist or a nudge keeps
   // them; a hand re-placed by hand does not). Manual placement can opt in.
@@ -4124,7 +4634,7 @@ export async function autoRigGLB(buffer, options = {}) {
 
   // Anatomical "left" axis (positive side of the body). Upright +Z facing →
   // left = +X; the Arm markers give it directly and survive any baked mirror.
-  const leftAxisRaw = [
+  const leftAxisRaw = creature ? [fwdSign, 0, 0] : [
     joints.LeftArm[0] - joints.RightArm[0],
     joints.LeftArm[1] - joints.RightArm[1],
     joints.LeftArm[2] - joints.RightArm[2],
@@ -4135,7 +4645,7 @@ export async function autoRigGLB(buffer, options = {}) {
   // Per-height body centerline: the central skeleton chain sampled by Y, so the
   // side gate follows a leaning/seated torso instead of a fixed vertical plane
   // at Hips[0]. Y-sorted; feet seed the low end so legs gate correctly.
-  const spineSamples = [
+  const spineSamples = creature ? [[0, joints.Hips]] : [
     [joints.LeftFoot[1], [(joints.LeftFoot[0] + joints.RightFoot[0]) / 2, joints.LeftFoot[1], (joints.LeftFoot[2] + joints.RightFoot[2]) / 2]],
     [joints.Hips[1], joints.Hips],
     [joints.Spine[1], joints.Spine],
@@ -4177,15 +4687,16 @@ export async function autoRigGLB(buffer, options = {}) {
   // pelvis. Each step lowered the mean error without deforming worse in the
   // stress poses.
   const strength = weightedJointOrder.map(name => (/Shoulder$/.test(name) ? 0.6 : name === 'Hips' ? 1.3 : 1));
-  const endBand = weightedJointOrder.map(name => (name === 'Neck' ? 0 : 0.04));
-  const startBand = weightedJointOrder.map(name => (/(Arm|Leg|Hand|Foot)$/.test(name) ? 0.04 : undefined));
+  const endBand = weightedJointOrder.map(name => (rigLayout.hierarchy.Head === name ? (creature ? 0.02 : 0) : 0.04));
+  const startBand = weightedJointOrder.map(name => (/(Arm|Leg|Hand|Foot)$/.test(name) || /(Leg\d+_|Wing|Fin\d_)[2-6]$/.test(name) ? 0.04 : undefined));
   const boneSegs = segList.map(s => [s]);
   const extraSegment = (bone, a, b) => {
     const i = weightedJointOrder.indexOf(bone);
     if (i >= 0 && joints[a] && joints[b]) boneSegs[i].push([joints[a], joints[b]]);
   };
   extraSegment('Hips', 'LeftUpLeg', 'RightUpLeg');
-  extraSegment('Spine2', 'LeftShoulder', 'RightShoulder');
+  extraSegment(rigLayout.hierarchy.LeftShoulder || 'Spine2', 'LeftShoulder', 'RightShoulder');
+  if (creature) extraSegment('Hips', 'Hips', 'Tail1');
   const axisOf = segList.map(([a, e]) => vec3Normalize(vec3Subtract(e, a)));
   const smooth01 = x => (x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x));
 
@@ -4194,7 +4705,8 @@ export async function autoRigGLB(buffer, options = {}) {
   // to plain euclidean distance.
   progress('weights', 0.34);
   const geoStatus = {};
-  const geodesic = options.geodesicWeights !== false
+  const lattice = layout.bodyPlan === 'object';
+  const geodesic = options.geodesicWeights !== false && !lattice
     ? buildGeodesicDistances(doc, bounds, bodyMeshes, bakedMeshes, boneSegs, geoStatus, ctx.vox)
     : null;
   // Strongest bones kept per vertex through smoothing (top-4 are exported).
@@ -4226,6 +4738,10 @@ export async function autoRigGLB(buffer, options = {}) {
   const field = createSparseWeights(totalVerts, WEIGHT_SLOTS, nB);
   const dists = new Float32Array(nB);
   const weights = new Float64Array(nB);
+  const segmentStart = [0];
+  for (const list of boneSegs) segmentStart.push(segmentStart.at(-1) + list.length);
+  const distances = segmentDistances(boneSegs.flat());
+  const flesh = layout.bodyPlan === 'quadruped' ? legFlesh(parts, joints, weightedJointOrder, segList) : null;
 
   for (const { prim, positions: arr, offset, count } of parts) {
     {
@@ -4234,6 +4750,9 @@ export async function autoRigGLB(buffer, options = {}) {
       for (let v = 0; v < count; v++) {
         if (((offset + v) & 0xffff) === 0) progress('weights', 0.36 + 0.32 * (offset + v) / totalVerts);
         const p = [arr[v * 3], arr[v * 3 + 1], arr[v * 3 + 2]];
+        // A prop bends and squashes as a block: every point at one height
+        // moves with the same bones.
+        if (lattice) { p[0] = joints.Hips[0]; p[2] = joints.Hips[2]; }
         const ctr = centerAtY(p[1]);
         // Signed distance from the midline along the anatomical left axis.
         const sd = leftAxisValid
@@ -4242,8 +4761,8 @@ export async function autoRigGLB(buffer, options = {}) {
 
         let dMin = Infinity;
         for (let b = 0; b < nB; b++) {
-          let d = distPointSegment(p, segList[b][0], segList[b][1]);
-          for (let s = 1; s < boneSegs[b].length; s++) d = Math.min(d, distPointSegment(p, boneSegs[b][s][0], boneSegs[b][s][1]));
+          let d = Infinity;
+          for (let s = segmentStart[b]; s < segmentStart[b + 1]; s++) d = Math.min(d, distances(s, p[0], p[1], p[2]));
           // max(euclid, geodesic): near the bone the two agree; across an air
           // gap the geodesic explodes and the influence dies. 26-conn BFS
           // underestimates true length, so it can only ever REMOVE bad
@@ -4252,6 +4771,9 @@ export async function autoRigGLB(buffer, options = {}) {
             const g = geodesic.distance(voxelIndex, v, b);
             if (g > d) d = g;
           }
+          // The belly of a short-legged animal is nearer to its knees than to
+          // its spine, yet no leg is that thick.
+          if (flesh && d > flesh[b]) d += 5 * (d - flesh[b]);
           dists[b] = d;
           if (d < dMin) dMin = d;
         }
@@ -4313,6 +4835,18 @@ export async function autoRigGLB(buffer, options = {}) {
   const weldEps = 1e-4 * H;
   const adjacency = buildJointAdjacency(parts, totalVerts, weldEps);
   smoothSparseWeights(field, adjacency, 2, 0.6);
+  if (creature && !lattice) {
+    const limbs = [], anchor = [], central = /^(Hips|Spine\d*|Neck\d*|Head)$/, seen = new Map();
+    const limbOf = weightedJointOrder.map(name => {
+      if (central.test(name)) return -1;
+      let top = name;
+      while (rigLayout.hierarchy[top] && !central.test(rigLayout.hierarchy[top])) top = rigLayout.hierarchy[top];
+      if (!seen.has(top)) { seen.set(top, limbs.length); limbs.push(top); anchor.push(Math.max(0, weightedJointOrder.indexOf(rigLayout.hierarchy[top] || 'Hips'))); }
+      return seen.get(top);
+    });
+    const mirrored = n => n.replace(/^Left|^Right/, side => (side === 'Left' ? 'Right' : 'Left'));
+    if (limbs.length) releasePieces(field, adjacency, limbOf, anchor, limbs.map(n => (mirrored(n) === n ? -1 : limbs.indexOf(mirrored(n)))));
+  }
 
   // Per dominant bone: skinned vertices, vertices without geodesic data and
   // vertices failing the cross-side / distant checks (joint confidence).
@@ -4366,12 +4900,19 @@ export async function autoRigGLB(buffer, options = {}) {
         const sd = leftAxisValid
           ? (p[0] - ctr[0]) * leftAxis[0] + (p[1] - ctr[1]) * leftAxis[1] + (p[2] - ctr[2]) * leftAxis[2]
           : p[0] - ctr[0];
+        // On a barrel-shaped animal even the right bone is far from the skin.
+        let far = 0.35 * H;
+        if (creature) for (let b = 0, near = Infinity; b < nB; b++) {
+          const d = distPointSegment(p, segList[b][0], segList[b][1]);
+          near = Math.min(near, flesh && d > flesh[b] ? d + 5 * (d - flesh[b]) : d);
+          if (b === nB - 1) far = lattice ? Infinity : Math.max(far, 1.6 * near);
+        }
         let wrongSide = 0, distant = false;
         for (let k = 0; k < 4; k++) {
           const b = best[k][0], w = weightsOut[v * 4 + k];
           if (w <= 0.05) continue;
           if (Math.abs(sd) > 0.06 * H && gatedBoneSide[b] !== 0 && gatedBoneSide[b] * sd < 0) wrongSide += w;
-          if (w > 0.15 && distPointSegment(p, segList[b][0], segList[b][1]) > 0.35 * H) distant = true;
+          if (w > 0.15 && distPointSegment(p, segList[b][0], segList[b][1]) > far) distant = true;
         }
         if (wrongSide > 0.10) qaCross++;
         if (distant) qaDistant++;
@@ -4395,11 +4936,11 @@ export async function autoRigGLB(buffer, options = {}) {
   const restValidation = validateRestSkin(doc, H);
   progress('deform-test', 0.86);
 
-  // Stress poses on the final influences (humanoid layouts only).
-  const deformation = layout.bodyPlan === 'humanoid' && options.deformationTest !== false
+  // Stress poses on the final influences.
+  const deformation = layout.bodyPlan !== 'object' && options.deformationTest !== false
     ? deformationStressTest({ parts, order: rigLayout.order, hierarchy: rigLayout.hierarchy, joints, height: H,
       forward: [0, 0, fwdSign], left: leftAxisValid ? leftAxis : [fwdSign, 0, 0],
-      fingerSides: layout.fingers.length ? activeFingerSides : [], twist: rigLayout !== layout })
+      fingerSides: layout.fingers.length ? activeFingerSides : [], twist: rigLayout !== layout, creature })
     : null;
 
   // Re-parent small nearby props (glasses, weapons, hats) under their nearest
@@ -4423,13 +4964,13 @@ export async function autoRigGLB(buffer, options = {}) {
     // Geodesic weighting state (never silent): budget truncation, low voxel
     // coverage, memory or voxelization failure all fall back to euclidean.
     const geoReasons = [];
-    if (options.geodesicWeights !== false) {
+    if (options.geodesicWeights !== false && !lattice) {
       if (geoStatus.truncated) geoReasons.push(`Voxel budget reached: only ${(100 * geoStatus.rasterized).toFixed(0)}% of the triangles entered the body volume; geodesic weights are approximate where it is missing.`);
       if (geoStatus.disabled === 'coverage') geoReasons.push(`Geodesic weighting disabled: only ${(100 * geoStatus.coverage).toFixed(0)}% of the vertices lie in the voxel shell (needs 50%); euclidean fallback used.`);
       else if (geoStatus.disabled === 'memory') geoReasons.push('Geodesic weighting disabled: the voxel field exceeds the memory budget; euclidean fallback used.');
       else if (!geodesic) geoReasons.push('Geodesic weighting unavailable (voxelization failed); euclidean fallback used.');
     }
-    notes.push(...geoReasons);
+    notes.push(...geoReasons, ...(guess.creature?.notes || []));
     if (propsAttached > 0) notes.push(`${propsAttached} prop mesh(es) rigidly attached to the skeleton.`);
     if (orientation.applied) notes.push(`Mesh faced ${orientation.facing}${orientation.upAxis !== '+Y' ? ` (up ${orientation.upAxis})` : ''} — rigged output rotated upright facing +Z.`);
     if (preset.compatibility === 'naming-convention') {
@@ -4441,11 +4982,11 @@ export async function autoRigGLB(buffer, options = {}) {
     const reliableVox = geoStatus.vox && !geoStatus.truncated && !(geoStatus.coverage < 0.5) ? geoStatus.vox
       : !geoStatus.vox && ctx.vox && !ctx.vox.truncated ? ctx.vox : null;
     const assessment = assessJoints({
-      joints, order: weightedJointOrder, ctx, vox: reliableVox,
+      joints, order: weightedJointOrder, ctx, vox: lattice ? null : reliableVox,
       guess: markersComplete ? null : { ...guess, jointSources: Object.fromEntries(Object.keys(sourceJoints).map(n => [n, n])) },
       fingerDetection: guess.fingerDetection, outsideBounds: diagnostics.outsideBounds,
       deformingFingers: layout.fingers.length ? activeFingerSides : [], deformation,
-      geodesic: options.geodesicWeights !== false ? { disabled: !geodesic } : null,
+      geodesic: options.geodesicWeights !== false && !lattice ? { disabled: !geodesic } : null,
       boneStats: Object.fromEntries(weightedJointOrder.map((name, b) => [name, boneStats[b]])),
       globalReasons: geoReasons.filter(() => !geodesic || geoStatus.truncated),
       globalFactor: geoStatus.truncated ? 0.95 : 1,
@@ -4472,6 +5013,8 @@ export async function autoRigGLB(buffer, options = {}) {
       boneOrientation,
       propsAttached,
       guessMethod: guess.method,
+      bodyPlan: layout.bodyPlan,
+      creature: guess.creature || null,
       orientation: { applied: orientation.applied, yawDegrees: orientation.yawDegrees, facing: orientation.facing, upAxis: orientation.upAxis },
       skeletonPreset: presetId,
       presetCompatibility: preset.compatibility,

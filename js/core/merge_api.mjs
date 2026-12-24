@@ -1223,13 +1223,53 @@ function animationRetargetPose(doc, animation) {
   return pose;
 }
 
+/**
+ * Rebind to the character the clips that were generated for its skeleton
+ * (extras.bjsMotion): every animated node has a namesake with the same parent
+ * and the same rest transform. Returns the set of adopted animations.
+ */
+function adoptNativeClips(doc, animations, characterNodes) {
+  const candidates = animations.filter(a => a.getExtras().bjsMotion && !a.getExtras().bjsRetargetPose);
+  const adopted = new Set();
+  if (!candidates.length) return adopted;
+  const byName = new Map(), repeated = new Set();
+  for (const node of characterNodes) {
+    if (byName.has(node.getName())) repeated.add(node.getName());
+    byName.set(node.getName(), node);
+  }
+  const parents = buildParentMap(doc);
+  const near = (a, b, tolerance) => a.every((v, i) => Math.abs(v - b[i]) <= tolerance);
+  const sameTurn = (a, b) => Math.abs(a.reduce((s, v, i) => s + v * b[i], 0)) > 0.999999;
+  // A file merged before has its posture offsets in the rest pose too.
+  const posture = Object.assign({}, ...candidates.map(a => a.getExtras().bjsMotion.posture));
+  const twinOf = new Map();
+  const twin = node => {
+    if (twinOf.has(node)) return twinOf.get(node);
+    const name = node.getName(), other = name && !repeated.has(name) ? byName.get(name) : null;
+    const size = Math.hypot(...node.getTranslation()) || 1, a = node.getRotation();
+    // The hips may hang from a different root; everything below must match.
+    const joint = other && /^(hips|pelvis)$/i.test(name) ? true : other && (parents.get(node)?.getName() || '') === (parents.get(other)?.getName() || '');
+    const same = joint && near(node.getTranslation(), other.getTranslation(), 1e-3 * size) && near(node.getScale(), other.getScale(), 1e-3)
+      && (sameTurn(a, other.getRotation()) || (posture[name] && sameTurn(a, qMul(other.getRotation(), posture[name]))));
+    twinOf.set(node, same ? other : null);
+    return twinOf.get(node);
+  };
+  for (const animation of candidates) {
+    const channels = animation.listChannels();
+    if (!channels.length || !channels.every(ch => ch.getTargetNode() && twin(ch.getTargetNode()))) continue;
+    for (const channel of channels) channel.setTargetNode(twin(channel.getTargetNode()));
+    adopted.add(animation);
+  }
+  return adopted;
+}
+
 function saveAnimationRetargetPose(doc, animations, nodes) {
   const root = doc.getRoot(), extras = root.getExtras();
   const poses = { ...extras.bjsRetargetPoses };
   let index = 1;
   while (Object.hasOwn(poses, `pose-${index}`)) index++;
   const id = `pose-${index}`;
-  poses[id] = { version: 1, nodes };
+  if (animations.length) poses[id] = { version: 1, nodes };
   for (const animation of animations) {
     animation.setExtras({ ...animation.getExtras(), bjsRetargetPose: id });
   }
@@ -1532,14 +1572,30 @@ function alignRetargetFacing(doc, charByName, charByNorm) {
   console.log(`[merge] Aligned character facing by ${Math.round(yaw * 180 / Math.PI)}° without changing skin weights.`);
 }
 
-function detectBodyPlan(rawNames, hasSkin) {
+function detectBodyPlan(rawNames, hasSkin, doc = null) {
   if (!hasSkin) return 'none';
+  // Rigs made by the Auto-Rig say what they are.
+  const own = doc?.getRoot().listSkins().map(skin => skin.getExtras()?.bjsBodyPlan).find(plan => typeof plan === 'string');
+  if (own) return own;
   const names = rawNames.map(name => (name || '').toLowerCase());
   const tailCount = names.filter(name => /(^|[:_.-])tail\d*/.test(name)).length;
   const hasFrontLeg = names.some(name => /scapula|shoulder_[lr]|front.*(leg|paw)/.test(name));
   const hasRearLeg = names.some(name => /hip_[lr]|hind.*(leg|paw)/.test(name));
   return tailCount >= 2 && hasFrontLeg && hasRearLeg ? 'quadruped' : 'humanoid';
 }
+
+// Joints each Auto-Rig creature layout must carry (canonical names).
+const LIMB_LABELS = { UpLeg: 'Hip', Leg: 'Knee', Foot: 'Ankle', Arm: 'Shoulder', ForeArm: 'Elbow', Hand: 'Wrist', Leg1_1: 'Leg root', Leg2_1: 'Second leg root', Leg3_1: 'Third leg root' };
+function creatureRequiredBones(bodyPlan) {
+  const both = names => names.flatMap(n => ['Left', 'Right'].map(side => ({ key: side + n, label: `${side} ${LIMB_LABELS[n]}`, critical: true })));
+  const core = [['Hips', 'Root / Pelvis'], ['Spine', 'Spine'], ['Head', 'Head']].map(([key, label]) => ({ key, label, critical: true }));
+  if (bodyPlan === 'quadruped') return [...core, ...both(['UpLeg', 'Leg', 'Foot', 'Arm', 'ForeArm', 'Hand'])];
+  if (bodyPlan === 'bird') return [...core, ...both(['UpLeg', 'Leg', 'Foot'])];
+  if (bodyPlan === 'multiped') return [...core, ...both(['Leg1_1', 'Leg2_1', 'Leg3_1'])];
+  if (bodyPlan === 'serpent' || bodyPlan === 'fish') return [...core, { key: 'Tail1', label: 'Tail', critical: true }];
+  return core;
+}
+const PLAN_LABELS = { humanoid: 'Humanoid', quadruped: 'Quadruped', bird: 'Bird', multiped: 'Multi-legged', serpent: 'Serpent', fish: 'Fish', object: 'Prop' };
 
 const QUADRUPED_REQUIRED_BONES = [
   { key: 'root', label: 'Root / Pelvis', pattern: /(^|[:_.-])(root|pelvis|hips?)([_\-.]|$)/, critical: true },
@@ -1648,10 +1704,14 @@ function scoreStatus(score) {
 function buildHealthReport({ doc, hasSkin, boneCount, rootBones, animations, skeletonType, poseStyle, charByName, charByNorm, rawNames, bodyPlan }) {
   const mesh = computeMeshStats(doc);
   const skinCount = doc.getRoot().listSkins().length;
-  const requiredBones = bodyPlan === 'quadruped' ? QUADRUPED_REQUIRED_BONES : HEALTH_REQUIRED_BONES;
+  // Generated creature rigs are checked by role, foreign quadrupeds by name.
+  const roles = new Set(doc.getRoot().listSkins().flatMap(skin => skin.listJoints()).map(joint => joint.getExtras()?.bjsCanonical).filter(Boolean));
+  const generated = bodyPlan !== 'humanoid' && bodyPlan !== 'none' && roles.has('Hips');
+  const requiredBones = generated ? creatureRequiredBones(bodyPlan)
+    : bodyPlan === 'quadruped' ? QUADRUPED_REQUIRED_BONES : HEALTH_REQUIRED_BONES;
   const rawLower = rawNames.map(name => (name || '').toLowerCase());
   const missingBones = hasSkin
-    ? requiredBones.filter(b => bodyPlan === 'quadruped'
+    ? requiredBones.filter(b => generated ? !roles.has(b.key) : bodyPlan === 'quadruped'
       ? !rawLower.some(name => b.pattern.test(name))
       : !hasCanonicalBone(b.key, charByName, charByNorm))
     : requiredBones;
@@ -1679,7 +1739,7 @@ function buildHealthReport({ doc, hasSkin, boneCount, rootBones, animations, ske
 
   if (!hasSkin) {
     addCheck('warn', 'No skin/skeleton assigned', 'This character can be previewed as a mesh, but controller animations need Auto-Rig or a skinned rig.', 32);
-  } else if (boneCount < 15) {
+  } else if (!generated && boneCount < 15) {
     addCheck('warn', 'Very small skeleton', `${boneCount} bones detected. Humanoid retargeting usually needs at least hips, spine, head, arms and legs.`, 16);
   } else {
     checks.push({ severity: 'pass', title: 'Skeleton detected', detail: `${boneCount} display bones across ${skinCount} skin${skinCount !== 1 ? 's' : ''}.` });
@@ -1691,7 +1751,7 @@ function buildHealthReport({ doc, hasSkin, boneCount, rootBones, animations, ske
     } else if (missingBones.length) {
       addCheck('warn', `Optional ${bodyPlan} bones missing`, `${missingBones.map(b => b.label).join(', ')}. Retargeting can still work, but feature coverage is reduced.`, Math.min(12, 3 * missingBones.length));
     } else {
-      checks.push({ severity: 'pass', title: `${bodyPlan === 'quadruped' ? 'Quadruped' : 'Humanoid'} bone coverage complete`, detail: 'All controller-critical limbs, spine and head targets were matched.' });
+      checks.push({ severity: 'pass', title: `${PLAN_LABELS[bodyPlan] || 'Humanoid'} bone coverage complete`, detail: 'All controller-critical limbs, spine and head targets were matched.' });
     }
   }
 
@@ -1826,12 +1886,14 @@ export async function analyzeGLB(buffer) {
   // A transform hierarchy is not a skeleton until a skin references it. This
   // prevents ordinary node/material names such as "defaultMaterial" from being
   // fingerprinted as a Rigify DEF rig.
-  const bodyPlan = detectBodyPlan(rawNames, hasSkin);
+  const bodyPlan = detectBodyPlan(rawNames, hasSkin, doc);
   let skeletonType = hasSkin
     ? detectSkeletonType(rawNames)
     : { id: 'none', label: 'No Skeleton', color: '#6b7280' };
   if (bodyPlan === 'quadruped' && skeletonType.id === 'unknown') {
     skeletonType = { id: 'quadruped', label: 'Generic Quadruped', color: '#22c55e' };
+  } else if (!['humanoid', 'none', 'quadruped'].includes(bodyPlan) || (bodyPlan === 'quadruped' && doc.getRoot().listSkins().some(skin => skin.getExtras()?.bjsBodyPlan))) {
+    skeletonType = { id: bodyPlan, label: `Auto-Rig ${PLAN_LABELS[bodyPlan] || bodyPlan}`, color: '#22c55e' };
   }
   const inferred = bodyPlan === 'humanoid' ? inferNumberedHumanoid(relevantNodes) : new Map();
   if (inferred.size && skeletonType.id === 'unknown') {
@@ -2432,7 +2494,10 @@ export async function mergeGLBs(charBuffer, animBuffer, options = {}) {
     if (previous) previous.dispose();
     animationsByName.set(name, anim);
   }
-  const importedAnims = charDoc.getRoot().listAnimations().filter(a => !origAnims.has(a));
+  // Clips the Motion Studio wrote for this very skeleton play exactly as they
+  // were made: rebound by name, never retargeted (posture offsets still apply).
+  const nativeAnims = adoptNativeClips(charDoc, charDoc.getRoot().listAnimations().filter(a => !origAnims.has(a)), origNodes);
+  const importedAnims = charDoc.getRoot().listAnimations().filter(a => !origAnims.has(a) && !nativeAnims.has(a));
   // console.log(`[merge] importedAnims (${importedAnims.length}): ${importedAnims.map(a => a.getName()).join(', ')}`);
 
   // ── De-share sampler outputs before retargeting ───────────────────────────
@@ -2446,7 +2511,7 @@ export async function mergeGLBs(charBuffer, animBuffer, options = {}) {
   {
     const seenOutputs = new Set();
     const buf = charDoc.getRoot().listBuffers()[0];
-    for (const anim of importedAnims) {
+    for (const anim of [...importedAnims, ...nativeAnims]) {
       for (const ch of anim.listChannels()) {
         const path = ch.getTargetPath();
         if (path !== 'rotation' && path !== 'translation') continue;
@@ -2533,6 +2598,22 @@ export async function mergeGLBs(charBuffer, animBuffer, options = {}) {
           if (offsetQ) postureOffsets.set(node, offsetQ);
         }
       }
+    }
+
+    for (const anim of nativeAnims) {
+      // The offsets already in a clip are remembered, so merging twice adds nothing.
+      const { posture: before = {}, ...motion } = anim.getExtras().bjsMotion, posture = {};
+      for (const ch of anim.listChannels()) {
+        if (ch.getTargetPath() !== 'rotation') continue;
+        const node = ch.getTargetNode(), offset = postureOffsets.get(node), previous = before[node.getName()];
+        if (offset) posture[node.getName()] = offset;
+        if (!offset && !previous) continue;
+        const change = qMul(previous ? qInvert(previous) : [0, 0, 0, 1], offset || [0, 0, 0, 1]);
+        const output = ch.getSampler().getOutput(), values = Float32Array.from(output.getArray());
+        for (let i = 0; i < values.length; i += 4) values.set(qMul(Array.from(values.subarray(i, i + 4)), change), i);
+        output.setArray(values);
+      }
+      anim.setExtras({ ...anim.getExtras(), bjsMotion: { ...motion, ...(Object.keys(posture).length ? { posture } : {}) } });
     }
 
     const referenceNodes = Object.fromEntries([...origNodes].filter(node => node.getName()).map(node => {
@@ -3131,7 +3212,7 @@ export async function mergeGLBs(charBuffer, animBuffer, options = {}) {
   dropExcludedAnimations(charDoc, cfg.excludeAnimationNames);
   await charDoc.transform(prune());
   if (cfg.requireAnimations && !charDoc.getRoot().listAnimations().some(anim =>
-    importedAnims.includes(anim) && !/t[_-]?pose/i.test(anim.getName()) && anim.listChannels().length)) {
+    (importedAnims.includes(anim) || nativeAnims.has(anim)) && !/t[_-]?pose/i.test(anim.getName()) && anim.listChannels().length)) {
     throw new Error('No matching animation tracks found for this character.');
   }
   // console.log(`[merge] Anims after prune: ${charDoc.getRoot().listAnimations().map(a => a.getName()).join(', ')}`);

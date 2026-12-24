@@ -194,8 +194,10 @@ function boneRoleNorm(name) {
 
 function resolveAutoRigBone(name, jointSources, nodeByName, nodeByNorm) {
   const sourceName = jointSources?.[name];
+  // Creature joints end in a number of their own (LeftLeg1_2). The norm drops
+  // one numeric suffix, so it gets a spare one to drop.
   return (sourceName && (nodeByName.get(sourceName) || nodeByNorm.get(boneRoleNorm(sourceName))))
-    || nodeByNorm.get(boneRoleNorm(name));
+    || nodeByName.get(name) || nodeByNorm.get(boneRoleNorm(`${name}_0`));
 }
 
 const BONE_ROLE_SETS = {
@@ -268,7 +270,7 @@ function loadPreferences() {
 
 function savePreferences() {
   try {
-    localStorage.setItem('builder_anim_mappings', JSON.stringify({ ...savedAnimMappings, ...animMappings }));
+    localStorage.setItem('builder_anim_mappings', JSON.stringify({ ...savedAnimMappings, ...animMappings }, (key, value) => (key === 'wanted' ? undefined : value)));
     localStorage.setItem('builder_key_bindings', JSON.stringify(keyBindings));
     localStorage.setItem('builder_physics_config', JSON.stringify(physicsConfig));
     localStorage.setItem('builder_custom_animations', JSON.stringify(customAnimations));
@@ -680,14 +682,14 @@ window.addEventListener('DOMContentLoaded', async () => {
 
     const originalKeyDown = CharCtrl.prototype._keyDown;
     CharCtrl.prototype._keyDown = function (code) {
-      this._previewAnim = null; // Clear active animation preview
-      this._previewLocoSpeed = null;
       const activeEl = document.activeElement;
       const isTyping = activeEl && (
         activeEl.tagName === 'INPUT' || activeEl.tagName === 'SELECT' || activeEl.tagName === 'TEXTAREA'
       );
       // Rig adjust mode: ignore all controller keys — skeleton must stay in T-pose
       if (isTyping || activeCatcherAction !== null || autoRigState) { this.keys = {}; return; }
+      this._previewAnim = null; // Any controller key ends the clip preview
+      this._previewLocoSpeed = null;
 
       originalKeyDown.call(this, code);
     };
@@ -711,6 +713,27 @@ window.addEventListener('DOMContentLoaded', async () => {
         return;
       }
       originalUpdateLocoAnim.call(this, hasMove, sprint, backward, blend);
+    };
+
+    // A clip is judged from any side: while one is previewed the camera orbits
+    // freely, and glides back behind the character when play resumes.
+    const originalCameraLock = CharCtrl.prototype._updateCameraLock;
+    CharCtrl.prototype._updateCameraLock = function () {
+      const cam = this.camera;
+      if (cam && (this._previewAnim || this._previewLocoSpeed != null)) {
+        this._previewCam = true;
+        this._lastCameraAlpha = cam.alpha;
+        this._lastCameraBeta = cam.beta;
+        return;
+      }
+      if (!cam || !this._previewCam) { originalCameraLock.call(this); return; }
+      scene.stopAnimation(cam);
+      const { radius, beta } = cam;
+      originalCameraLock.call(this);
+      const dr = cam.radius - radius, db = cam.beta - beta;
+      if (this._pointerDragging || Math.abs(dr) + Math.abs(db) < 0.02) { this._previewCam = false; return; }
+      cam.radius = radius + dr * 0.14;
+      cam.beta = beta + db * 0.14;
     };
   }
 
@@ -1249,6 +1272,11 @@ async function initBabylonScene() {
 
   engine.runRenderLoop(() => scene.render());
   window.addEventListener('resize', () => engine.resize());
+
+  // The key help folds away; small windows start with it folded.
+  const keyHelp = document.querySelector('.keyboard-controls-tooltip');
+  if (keyHelp && globalThis.matchMedia?.('(max-width: 900px), (max-height: 520px)').matches) keyHelp.open = false;
+  keyHelp?.querySelector?.('summary')?.addEventListener('click', e => e.currentTarget.blur()); // Space must jump, not fold
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -1298,6 +1326,7 @@ function resetLoaderSteps() {
 // errors stay longer and can be dismissed, and a toast may carry one action
 // button (e.g. "Review joints").
 const TOAST_LIMIT = 4;
+const clearToasts = () => pageElement('toast-stack')?.replaceChildren?.();
 function showToast(msg, isError = false, { action = null, sticky = false } = {}) {
   const stack = pageElement('toast-stack');
   if (!stack) return;
@@ -1608,9 +1637,14 @@ async function orientImportedMesh(buffer, name) {
   try {
     const formData = new FormData();
     formData.append('file', new Blob([buffer], { type: 'model/gltf-binary' }), name);
+    const { bodyPlan } = autoRigLayoutSelection(), asked = { ...(bodyPlan !== 'auto' ? { bodyPlan } : {}), ...(Number.isFinite(autoRigOnce?.turn) ? { turn: autoRigOnce.turn } : {}) };
+    if (Object.keys(asked).length) formData.append('options', JSON.stringify(asked));
     const res = await serverFetch('/api/autorig-orient', { method: 'POST', body: formData }, { label: 'Standing the model up' });
-    if (res.status !== 200) return buffer;
+    if (res.status !== 200 && res.status !== 204) return buffer;
     const orientation = JSON.parse(res.headers?.get?.('X-Autorig-Orientation') || '{}');
+    // The body it found spares the joint analysis a second pass.
+    if (BODY_PLANS[orientation.bodyPlan?.plan]) autoRigDetectedLayout.bodyPlan = orientation.bodyPlan.plan;
+    if (res.status === 204) return buffer;
     const oriented = await res.arrayBuffer();
     const steps = [];
     if (orientation.applied) steps.push(`faced ${orientation.facing || 'sideways'} — turned to face forward (+Z)`);
@@ -1644,10 +1678,19 @@ function resetPostureForNewRig() {
 // "Automatic" body plan / finger count resolve to what the analysis detected
 // on the current model. Reset on every genuine import.
 let autoRigDetectedLayout = { bodyPlan: null, fingerCount: null };
+// Asked from the rig card for the current model only: { bodyPlan?, turn? }.
+let autoRigOnce = null;
+
+const BODY_PLANS = {
+  humanoid: { icon: '🧍', label: 'Person', a: 'a person' }, quadruped: { icon: '🐾', label: 'Four-legged animal', a: 'a four-legged animal' },
+  bird: { icon: '🐦', label: 'Bird', a: 'a bird' }, multiped: { icon: '🕷️', label: 'Many-legged creature', a: 'a many-legged creature' },
+  serpent: { icon: '🐍', label: 'Snake / worm', a: 'a snake' }, fish: { icon: '🐟', label: 'Fish', a: 'a fish' }, object: { icon: '📦', label: 'Object', a: 'an object' },
+};
+const bodyPlanLabel = plan => BODY_PLANS[plan]?.label || 'Person';
 
 function autoRigLayoutSelection() {
   return {
-    bodyPlan: document.getElementById('autorig-body-plan')?.value || 'auto',
+    bodyPlan: autoRigOnce?.bodyPlan || document.getElementById('autorig-body-plan')?.value || 'auto',
     fingerCount: document.getElementById('autorig-finger-count')?.value ?? 'auto',
   };
 }
@@ -1774,9 +1817,9 @@ async function autoRigImportedMesh(name) {
     if (!analysed) return 'superseded';
     const { guess, layoutOptions } = analysed;
     const selection = autoRigLayoutSelection();
-    if (selection.bodyPlan !== 'auto' && guess.suggestedBodyPlan && guess.suggestedBodyPlan !== layoutOptions.bodyPlan) {
+    if (selection.bodyPlan !== 'auto' && !autoRigOnce?.bodyPlan && guess.suggestedBodyPlan && guess.suggestedBodyPlan !== layoutOptions.bodyPlan) {
       // An explicit body plan contradicts the analysis: let the user confirm it.
-      showToast(`This mesh looks like a ${guess.suggestedBodyPlan === 'quadruped' ? 'quadruped' : 'humanoid'} — set Body plan to Automatic, review the joints and apply the rig.`);
+      showToast(`This mesh looks like ${BODY_PLANS[guess.suggestedBodyPlan]?.a || 'something else'} — set Body plan to Automatic, review the joints and apply the rig.`);
       return 'review';
     }
     if (guess.verdict === 'review') {
@@ -1844,8 +1887,12 @@ function announceRigResult(name, report, guess = null) {
   }
 }
 
-async function loadCharacterMeshFile(file, preloadedBuffer = null, internalRigReload = false, { skipAnimationMerge = false } = {}) {
+async function loadCharacterMeshFile(file, preloadedBuffer = null, internalRigReload = false, { skipAnimationMerge = false, once = null } = {}) {
+  const motion = globalThis.BuilderMotion;
   if (!internalRigReload) {
+    clearToasts(); // they speak of the previous model or rig
+    if (!once) facingSettled = false;
+    autoRigOnce = once;
     autoRigModelRevision++;
     cancelAutoRigAdjust();
     autoRigBodyMeshIds = null;
@@ -1869,7 +1916,7 @@ async function loadCharacterMeshFile(file, preloadedBuffer = null, internalRigRe
   }
   if (!internalRigReload) {
     resetCharacterTransform();
-    animationsGlbBuffer = null;
+    if (!once) animationsGlbBuffer = null;
     lastAppliedRig = null; // genuine new import → drop any remembered rig
     autoRigSourceGlbBuffer = null;
     if (preserveBoneOverridesOnNextImport) preserveBoneOverridesOnNextImport = false;
@@ -1884,6 +1931,7 @@ async function loadCharacterMeshFile(file, preloadedBuffer = null, internalRigRe
   showLoading(`Importing ${file.name}…`);
 
   let arrayBuffer = preloadedBuffer || await file.arrayBuffer();
+  if (!internalRigReload && !once) motion?.adoptRecipes(arrayBuffer);
   if (!internalRigReload) arrayBuffer = await orientImportedMesh(arrayBuffer, file.name);
   characterGlbBuffer = arrayBuffer;
   originalCharacterGlbBuffer = arrayBuffer;
@@ -1932,6 +1980,14 @@ async function loadCharacterMeshFile(file, preloadedBuffer = null, internalRigRe
 
     updateCharStatusBar(file.name);
 
+    // The bundled library is human motion: anything else gets a move set
+    // generated for its own body, and the clips made here are made again.
+    if (motion && !staticImport && !skipAnimationMerge && await applyCreatureAnimations(motion)) {
+      hideLoading();
+      if (openRigEditor) await startAutoRigAdjust();
+      return;
+    }
+
     // No usable animation set in imported character (none, or a single clip
     // like a mixamo.com export / t-pose) → use default animations.glb
     if (!animationsGlbBuffer && detectedAnimations.length <= 1) {
@@ -1953,10 +2009,12 @@ async function loadCharacterMeshFile(file, preloadedBuffer = null, internalRigRe
     // A static mesh has nothing to retarget onto: keep the library for the rig.
     if (animationsGlbBuffer && !staticImport && !skipAnimationMerge) {
       await applyPreloadedAnimations();
+      await motion?.regenerate();
     } else {
       hideLoading();
       showToast(`✓ ${file.name} loaded!`);
     }
+    motion?.refresh();
     if (openRigEditor) await startAutoRigAdjust();
   } catch (err) {
     console.error(err);
@@ -1966,6 +2024,36 @@ async function loadCharacterMeshFile(file, preloadedBuffer = null, internalRigRe
     showToast('Failed to load character: ' + err.message, true);
     if (internalRigReload) throw err;
   }
+}
+
+// Animals, creatures and objects: true when the model is one and is now animated.
+async function applyCreatureAnimations(motion) {
+  let studio = null;
+  try { studio = await motion.getStudio(); } catch (error) { console.info('[motion]', error.message); }
+  if (!studio || studio.kind === 'humanoid') return false;
+  const imported = animationsGlbBuffer && glbAnimationNames(animationsGlbBuffer).some(name => !motion.has(name));
+  if (imported) await applyPreloadedAnimations();
+  const own = detectedAnimations.length;
+  await motion.regenerate();
+  if (own <= 1 && !detectedAnimations.includes('Idle_Loop')) {
+    showLoading('Creating its moves…');
+    const count = await motion.generateSet({ announce: false });
+    showToast(`✓ ${bodyPlanLabel(studio.plan)} ready with ${count} moves of its own — press W to ${{ fish: 'swim', serpent: 'crawl', object: 'move' }[studio.plan] || 'walk'}, Space to jump.`);
+  } else showToast(`✓ ${characterFilename} loaded!`);
+  motion.refresh();
+  return true;
+}
+
+// Rig the current model again from its untouched mesh, as another kind of body
+// or facing the other way.
+let facingSettled = false;
+async function rigAgain(once) {
+  const source = autoRigSourceGlbBuffer;
+  if (!source || autoRigRequest) return;
+  // Once the user has said which way it faces, no analysis overrules it.
+  facingSettled ||= Number.isFinite(once.turn);
+  const layout = { bodyPlan: autoRigDetectedLayout.bodyPlan || skeletonInfo?.health?.bodyPlan || undefined, ...(facingSettled ? { turn: 0 } : {}), ...once };
+  await loadCharacterMeshFile(new File([source], characterFilename), source, false, { once: layout });
 }
 
 async function updateSkeletonInfoAfterMerge(mergedBuffer) {
@@ -2265,6 +2353,22 @@ async function loadAnimationsOffline(arrayBuffer, filename, removeExistingAnimat
   updateExportCode();
 }
 
+// A hen or a dragon is followed from a distance in proportion to its size. The
+// distance chosen for people comes back with the next one, unless it was
+// changed by hand in between.
+function fitCameraDistance(size) {
+  const previous = JSON.parse(localStorage.getItem('builder_camera_fit') || 'null');
+  localStorage.removeItem('builder_camera_fit');
+  if (previous && physicsConfig.CAM_FOLLOW_DIST === previous.set) physicsConfig.CAM_FOLLOW_DIST = previous.before;
+  const extent = Math.max(size?.y || 0, 0.7 * (size?.x || 0), 0.7 * (size?.z || 0));
+  if (extent > 0 && (extent < 1.2 || extent > 2.6)) {
+    const before = physicsConfig.CAM_FOLLOW_DIST;
+    const set = Math.round(10 * Math.max(2.4, Math.min(18, before * extent / 1.75))) / 10;
+    physicsConfig.CAM_FOLLOW_DIST = set;
+    localStorage.setItem('builder_camera_fit', JSON.stringify({ before, set }));
+  }
+}
+
 // ═══════════════════════════════════════════════════════════
 // CORE GLB LOADER → BABYLON SCENE
 // ═══════════════════════════════════════════════════════════
@@ -2344,6 +2448,10 @@ async function _loadGlbIntoScene(arrayBuffer, filename = 'model.glb', animOnly =
   charRoot.setParent(charTransformWrapper);
   charRoot.position.set(0, -0.97, 0);
   charRoot.rotation.set(0, 0, 0);
+
+  const bodySize = globalThis.BJSCamera?.characterSize(charRoot, charRes.skeletons);
+  fitCameraDistance(bodySize);
+  const lookOffset = globalThis.BJSCamera?.cameraLookOffset(bodySize.y) ?? 0.4;
 
   const animCtrl = new AnimCtrl(filteredGroups, scene);
   const charCtrl = new CharCtrl(playerCapsule, charRoot, camera, animCtrl, scene, {
@@ -2583,7 +2691,7 @@ async function _loadGlbIntoScene(arrayBuffer, filename = 'model.glb', animOnly =
     if (autoRigState) return; // rig mode: user pans freely (right-drag), don't recenter
     const deflection = activeCharacter.charCtrl.visualLocalY - activeCharacter.charCtrl.targetLocalY;
     const currentScaleY = activeCharacter.playerCapsule.scaling.y;
-    const tgt = activeCharacter.playerCapsule.position.add(new BABYLON.Vector3(0, (0.4 + deflection) * currentScaleY, 0));
+    const tgt = activeCharacter.playerCapsule.position.add(new BABYLON.Vector3(0, (lookOffset + deflection) * currentScaleY, 0));
     const cameraDt = Math.min(0.05, scene.getEngine().getDeltaTime() / 1000);
     camera.target = BABYLON.Vector3.Lerp(camera.target, tgt, 1 - Math.exp(-8 * cameraDt));
 
@@ -2623,6 +2731,7 @@ async function _loadGlbIntoScene(arrayBuffer, filename = 'model.glb', animOnly =
 // ANIMATION DELETE
 // ═══════════════════════════════════════════════════════════
 function deleteAnimation(animName) {
+  globalThis.BuilderMotion?.forget(animName);
   detectedAnimations = detectedAnimations.filter(n => n !== animName);
   deletedAnimationNames.add(animName);
 
@@ -2799,7 +2908,7 @@ function renderSkeletonHealth(health) {
           <strong>Rig Health Check</strong>
           <span class="health-status">${escapeHtml(labels[health.status] || health.status || 'Unknown')}</span>
         </div>
-        <div class="health-summary">${escapeHtml(summary)} ${health.bodyPlan === 'quadruped' ? 'Quadruped' : 'Humanoid'} coverage: ${Math.round(health.coverage || 0)}%.</div>
+        <div class="health-summary">${escapeHtml(summary)} ${bodyPlanLabel(health.bodyPlan)} coverage: ${Math.round(health.coverage || 0)}%.</div>
       </div>
     </div>
     <div class="health-metrics">
@@ -2840,19 +2949,27 @@ function renderSkeletonHealth(health) {
   });
 }
 
-function expandCollapsible(targetId) {
+function expandCollapsible(targetId, open = true) {
   const content = document.getElementById(targetId);
   if (!content) return;
-  content.classList.remove('collapsed');
+  content.classList.toggle('collapsed', !open);
   const header = document.querySelector(`[data-target="${targetId}"]`);
   const chevron = header?.querySelector('.chevron');
-  if (chevron) chevron.textContent = '▾';
+  if (chevron) chevron.textContent = open ? '▾' : '▸';
 }
 
 function renderSkeletonSection(info) {
   const section = document.getElementById('section-skeleton');
   if (section) section.style.display = 'block';
-  expandCollapsible('skeleton-content');
+  // The rig card says it all when the skeleton is fine; open the details when not.
+  const poor = !info.hasSkin || !info.boneCount || /needs-review|blocked/.test(info.health?.status || '');
+  if (poor) {
+    expandCollapsible('skeleton-content');
+    if (section) section.dataset.opened = 'auto';
+  } else if (section?.dataset?.opened) {
+    delete section.dataset.opened;
+    expandCollapsible('skeleton-content', false);
+  }
   renderExportChecklist();
 
   const noticEl = document.getElementById('skeleton-notice');
@@ -2863,6 +2980,7 @@ function renderSkeletonSection(info) {
   if (!treeEl) return;
 
   treeEl.innerHTML = '';
+  renderRigCard();
   renderSkeletonHealth(info.health);
   if (countBadge) countBadge.textContent = `${info.boneCount} bone${info.boneCount !== 1 ? 's' : ''}`;
 
@@ -2879,7 +2997,7 @@ function renderSkeletonSection(info) {
   }
 
   if (poseBadge) {
-    if (info.poseStyle && info.poseStyle !== 'UNKNOWN') {
+    if (info.poseStyle && info.poseStyle !== 'UNKNOWN' && (info.health?.bodyPlan || 'humanoid') === 'humanoid') {
       poseBadge.textContent = info.poseStyle;
       poseBadge.style.display = 'inline-block';
       if (info.poseStyle === 'T-POSE') {
@@ -3133,8 +3251,15 @@ const AUTORIG_JOINT_GROUPS = [
   { id: 'groin', label: 'Hips / Groin', color: '#f472b6', joints: ['Hips', 'LeftUpLeg', 'RightUpLeg'] },
   { id: 'knee', label: 'Knees', color: '#fb923c', joints: ['LeftLeg', 'RightLeg'] },
   { id: 'foot', label: 'Feet / Toes', color: '#f87171', joints: ['LeftFoot', 'RightFoot', 'LeftToeBase', 'RightToeBase'] },
-  { id: 'tail', label: 'Tail', color: '#c084fc', joints: ['Tail1', 'Tail2', 'Tail3'] },
+  { id: 'tail', label: 'Tail', color: '#c084fc', joints: ['Tail1', 'Tail2', 'Tail3'], also: /^Tail\d+$/ },
+  { id: 'legs', label: 'Legs', color: '#fb923c', joints: [], also: /^(Left|Right)Leg\d+_\d$/ },
+  { id: 'wings', label: 'Wings', color: '#60a5fa', joints: [], also: /^(Left|Right)Wing\d$/ },
+  { id: 'fins', label: 'Fins', color: '#2dd4bf', joints: [], also: /^(Left|Right)?Fin\d*_?\d?$/ },
+  { id: 'ears', label: 'Ears', color: '#4ade80', joints: [], also: /^(Left|Right)Ear\d$/ },
+  { id: 'tentacles', label: 'Tentacles', color: '#fde047', joints: [], also: /^(Left|Right)?Tentacle\d+_\d+$/ },
 ];
+AUTORIG_JOINT_GROUPS.find(g => g.id === 'spine').also = /^Spine\d+$/;
+AUTORIG_JOINT_GROUPS.find(g => g.id === 'head').also = /^Neck\d+$/;
 
 // Friendly anatomical names shown in the hover tooltip
 const AUTORIG_JOINT_LABELS = {
@@ -3154,11 +3279,17 @@ function autoRigJointLabel(name) {
     const segment = { 1: 'Base knuckle', 2: 'Middle joint', 3: 'Fingertip joint' }[finger[3]];
     return `${finger[1]} ${finger[2]} · ${segment}`;
   }
+  // Creature chains: “LeftLeg2_3” → “Left leg 2 · joint 3”.
+  const chain = /^(Left|Right)?(Leg|Wing|Fin|Ear|Tentacle|Tail|Neck|Spine)(\d+)(?:_(\d+))?$/.exec(name);
+  if (chain) {
+    const [, side, part, a, b] = chain, what = `${side ? `${side} ${part.toLowerCase()}` : part}`;
+    return b ? `${what} ${a} · joint ${b}` : `${what} · joint ${a}`;
+  }
   return name;
 }
 
 function autoRigGroupOf(jointName) {
-  return AUTORIG_JOINT_GROUPS.find(g => g.joints.includes(jointName)) || null;
+  return AUTORIG_JOINT_GROUPS.find(g => g.joints.includes(jointName)) || AUTORIG_JOINT_GROUPS.find(g => g.also?.test(jointName)) || null;
 }
 
 function renderAutoRigLegend(markers, gizmoManager) {
@@ -3174,7 +3305,7 @@ function renderAutoRigLegend(markers, gizmoManager) {
   el.innerHTML = `<div class="autorig-legend-title" style="margin-bottom: 8px;">Joint Markers<br>(Ctrl+Click Mesh to Place)</div>` +
     AUTORIG_JOINT_GROUPS.map(g => {
       // Only joints present in the active layout (finger count / body plan)
-      const present = g.joints.filter(j => activeMarkers.has(j));
+      const present = [...g.joints.filter(j => activeMarkers.has(j)), ...[...activeMarkers.keys()].filter(j => !g.joints.includes(j) && autoRigGroupOf(j) === g)];
       if (!present.length) return '';
       const jointButtons = present.map(j => {
         const activeClass = (j === attachedJoint) ? 'active' : '';
@@ -3242,7 +3373,7 @@ function getAutoRigLayoutOptions() {
 function syncAutoRigLayoutHints() {
   const resolved = getAutoRigLayoutOptions();
   const planAuto = document.querySelector?.('#autorig-body-plan option[value="auto"]');
-  if (planAuto) planAuto.textContent = `✨ Automatic${autoRigDetectedLayout.bodyPlan ? ` (${resolved.bodyPlan === 'quadruped' ? 'animal' : 'humanoid'})` : ''}`;
+  if (planAuto) planAuto.textContent = `✨ Automatic${autoRigDetectedLayout.bodyPlan ? ` (${bodyPlanLabel(resolved.bodyPlan).toLowerCase()})` : ''}`;
   const fingerAuto = document.querySelector?.('#autorig-finger-count option[value="auto"]');
   if (fingerAuto) fingerAuto.textContent = `✨ Automatic${Number.isInteger(autoRigDetectedLayout.fingerCount) ? ` (${resolved.fingerCount} fingers)` : ''}`;
 }
@@ -3307,7 +3438,7 @@ function syncAutoRigFingerUI() {
   }
   // Symmetric editing defaults stay; posture pose buttons are humanoid-only.
   document.querySelectorAll('.autorig-pose-btn').forEach(b => {
-    b.disabled = bodyPlan === 'quadruped' && (b.dataset.pose === 't' || b.dataset.pose === 'a');
+    b.disabled = bodyPlan !== 'humanoid' && (b.dataset.pose === 't' || b.dataset.pose === 'a');
   });
 }
 
@@ -3316,11 +3447,12 @@ function setupAutoRigControls() {
   // Restore last-used layout selections
   const planSel = document.getElementById('autorig-body-plan');
   const fingerSel = document.getElementById('autorig-finger-count');
-  if (planSel) planSel.value = localStorage.getItem('builder_autorig_body_plan') || 'auto';
+  // The body belongs to the model, not to the user: it never carries over.
+  if (planSel) planSel.value = 'auto';
   if (fingerSel) fingerSel.value = localStorage.getItem('builder_autorig_finger_count') || 'auto';
   syncAutoRigFingerUI();
   const onLayoutChange = () => {
-    localStorage.setItem('builder_autorig_body_plan', planSel?.value || 'auto');
+    autoRigOnce = null;
     localStorage.setItem('builder_autorig_finger_count', fingerSel?.value || 'auto');
     syncAutoRigFingerUI();
     syncAutoRigLayoutHints();
@@ -3334,6 +3466,10 @@ function setupAutoRigControls() {
     autoImport.checked = localStorage.getItem('builder_autorig_on_import') !== '0';
     autoImport.addEventListener('change', () => localStorage.setItem('builder_autorig_on_import', autoImport.checked ? '1' : '0'));
   }
+  document.getElementById('btn-rig-adjust')?.addEventListener('click', () => startAutoRigAdjust());
+  document.getElementById('btn-rig-turn')?.addEventListener('click', () => rigAgain({ turn: 180 }));
+  document.getElementById('rig-plan')?.addEventListener('change', event => rigAgain({ bodyPlan: event.target.value }));
+  document.getElementById('btn-rig-animate')?.addEventListener('click', () => { activateBuilderTab('animations'); document.getElementById('motion-prompt')?.focus(); });
   document.getElementById('btn-autorig-apply')?.addEventListener('click', applyAutoRig);
   document.getElementById('btn-autorig-cancel')?.addEventListener('click', cancelAutoRigAdjust);
   document.getElementById('btn-autorig-undo')?.addEventListener('click', undoLastRig);
@@ -3414,6 +3550,8 @@ function rotateRigCharacter(deltaYaw) {
 }
 
 // ── Rig viewport mode: isolate the character, studio backdrop, camera presets ─
+const RIG_LIST_WIDTH = 286; // joint list and its margins (.autorig-left-col)
+const RIG_LIST_MIN_VIEWPORT = 720; // narrower viewports hide the list
 function enterRigViewportMode() {
   if (!activeCharacter || !autoRigState) return;
 
@@ -3442,7 +3580,23 @@ function enterRigViewportMode() {
   if (ctrlTip) ctrlTip.style.display = 'none';
 
   const ui = document.getElementById('autorig-viewport-ui');
-  if (ui) ui.style.display = 'flex';
+  if (ui) {
+    ui.style.display = 'flex';
+    // The human pose picture and the T / A poses mean nothing to a spider.
+    ui.dataset.plan = autoRigState.layoutOptions?.bodyPlan || 'humanoid';
+  }
+  document.body.classList.add('rig-mode');
+  engine.resize(); // narrow windows give the viewport more height while rigging
+
+  // Draw beside the joint list, never behind it.
+  const prevViewport = camera.viewport;
+  const fitViewport = () => {
+    const width = engine.getRenderingCanvas()?.clientWidth || 0;
+    const left = width >= RIG_LIST_MIN_VIEWPORT ? RIG_LIST_WIDTH / width : 0;
+    camera.viewport = new BABYLON.Viewport(left, 0, 1 - left, 1);
+  };
+  fitViewport();
+  const resizeObserver = engine.onResizeObservable?.add(fitViewport);
 
   // Hand camera control back to the user the moment they grab the viewport
   const pointerObserver = scene.onPointerObservable.add((pi) => {
@@ -3471,6 +3625,7 @@ function enterRigViewportMode() {
   const charRoot = activeCharacter.charRoot;
   autoRigState.viewportMode = {
     hiddenMeshes, prevClearColor, hud, prevHudDisplay, ctrlTip, prevCtrlTipDisplay, pointerObserver,
+    prevViewport, resizeObserver,
     prevPanningSensibility, prevMinZ, prevLowerRadiusLimit, prevWheelPrecision,
     rigWheelInput, prevInputWheelPrecision,
     prevTarget: camera.target.clone(),
@@ -3487,7 +3642,8 @@ function enterRigViewportMode() {
     if (mbtn) mbtn.title = collapsed ? 'Show pose reference' : 'Hide pose reference';
   }
 
-  setRigView('front');
+  // Long bodies are read from the side, spread ones from above, upright ones from the front.
+  setRigView({ quadruped: 'side', bird: 'side', fish: 'side', serpent: 'top', multiped: 'top' }[autoRigState.layoutOptions?.bodyPlan] || 'front');
 }
 
 function exitRigViewportMode(state) {
@@ -3504,6 +3660,10 @@ function exitRigViewportMode(state) {
     }
   }
   if (vm.pointerObserver) scene.onPointerObservable.remove(vm.pointerObserver);
+  if (vm.resizeObserver) engine.onResizeObservable.remove(vm.resizeObserver);
+  if (vm.prevViewport) camera.viewport = vm.prevViewport;
+  document.body.classList.remove('rig-mode');
+  engine.resize();
   scene.stopAnimation(camera);
   if (vm.prevPanningSensibility !== undefined) camera.panningSensibility = vm.prevPanningSensibility;
   if (vm.prevMinZ !== undefined) camera.minZ = vm.prevMinZ;
@@ -3523,7 +3683,6 @@ function exitRigViewportMode(state) {
 function setRigView(view) {
   if (!autoRigState) return;
   const h = autoRigState.sceneHeight || 1.8; // scene units, not GLB units
-  const radius = Math.min(Math.max(h * 2.1, 2.5), 18);
 
   // Presets are relative to the character's facing, not world axes — the capsule
   // yaw is arbitrary (the controller rotates it during the load-time walk).
@@ -3558,7 +3717,7 @@ function setRigView(view) {
   // Recenter on the character (undoes any right-drag panning offset).
   // Use the world bounding center of the visible meshes — the capsule position
   // can be offset from where the frozen bind-pose mesh actually renders.
-  let cx = NaN, cy = NaN, cz = NaN;
+  let cx = NaN, cy = NaN, cz = NaN, span = 0, tall = h;
   if (activeCharacter?.rawMeshes?.length) {
     const min = new BABYLON.Vector3(Infinity, Infinity, Infinity);
     const max = new BABYLON.Vector3(-Infinity, -Infinity, -Infinity);
@@ -3571,6 +3730,8 @@ function setRigView(view) {
     });
     if (Number.isFinite(max.x - min.x)) {
       cx = (min.x + max.x) / 2; cy = (min.y + max.y) / 2; cz = (min.z + max.z) / 2;
+      span = Math.max(max.x - min.x, max.z - min.z);
+      tall = view === 'top' ? span : max.y - min.y;
     }
   }
   if (Number.isFinite(cx)) {
@@ -3581,7 +3742,24 @@ function setRigView(view) {
   }
   camera.alpha = alpha;
   camera.beta = beta;
-  camera.radius = radius;
+  // Far enough for the height and for the width the viewport leaves free.
+  const seen = 2 * Math.tan(camera.fov / 2), reach = seen * Math.min(engine.getAspectRatio(camera), 1);
+  const { above, below } = rigBarMargins(), free = Math.max(1 - above - below, 0.3);
+  camera.radius = Math.min(Math.max(h * 2.1, 1.15 * span / reach, 1.06 * tall / (seen * free), 0.4), 18);
+  // Centre it between the bars, not behind them.
+  if (below !== above && camera.getDirection) {
+    camera.getViewMatrix(true);
+    camera.target.subtractInPlace(camera.getDirection(BABYLON.Vector3.Up()).scale((below - above) / 2 * seen * camera.radius));
+  }
+}
+
+/** Shares of the viewport's height taken by the rig bars at its top and bottom. */
+function rigBarMargins() {
+  const area = engine.getRenderingCanvas?.()?.getBoundingClientRect?.();
+  if (!area?.height) return { above: 0, below: 0 };
+  const boxes = names => names.map(name => document.querySelector(name)?.getBoundingClientRect?.()).filter(box => box?.height);
+  const top = boxes(['.autorig-view-bar']).map(box => box.bottom - area.top), bottom = boxes(['.autorig-pose-bar', '.autorig-action-bar']).map(box => area.bottom - box.top);
+  return { above: Math.max(0, ...top) / area.height, below: Math.max(0, ...bottom) / area.height };
 }
 
 // ── Force pose: Rest / T-Pose / A-Pose ───────────────────────────────────────
@@ -4094,7 +4272,7 @@ function renderAutoRigDiagnostics(guess) {
   const unsure = guess.verdict === 'review' || reviewJoints.length > 0;
   panel.dataset.status = unsure ? 'review' : diagnostics.status;
   const confidence = Number.isFinite(guess.confidence) ? ` · confidence ${Math.round(guess.confidence * 100)}%` : '';
-  const layout = `${guess.bodyPlan === 'quadruped' ? 'Animal' : 'Humanoid'}${Number.isInteger(guess.fingerCount) ? `, ${guess.fingerCount} fingers` : ''}`;
+  const layout = `${bodyPlanLabel(guess.bodyPlan)}${Number.isInteger(guess.fingerCount) ? `, ${guess.fingerCount} fingers` : ''}`;
   panel.innerHTML = `<strong>${!unsure && diagnostics.status === 'ready' ? 'Analysis complete — ready to apply' : 'Check joint placement'}</strong>
     <p class="autorig-diag-meta">Detected: ${escapeHtml(layout)}${confidence}</p>
     ${reviewJoints.length ? `<div class="autorig-review-list"><span>Check the <b>red</b> markers:</span> ${reviewJoints.map(name => `<button type="button" class="autorig-review-chip" data-rig-joint="${escapeHtml(name)}">${escapeHtml(autoRigJointLabel(name))}</button>`).join('')}</div>` : ''}
@@ -4183,9 +4361,7 @@ async function startAutoRigAdjust() {
   renderAutoRigDiagnostics(guess);
 
   if (guess.suggestedBodyPlan && guess.suggestedBodyPlan !== layoutOptions.bodyPlan) {
-    showToast(guess.suggestedBodyPlan === 'quadruped'
-      ? '🐾 This mesh looks like a quadruped — set Body plan to Automatic or Animal for better markers.'
-      : 'This mesh looks like a humanoid — set Body plan to Automatic or Humanoid for better markers.');
+    showToast(`This mesh looks like ${BODY_PLANS[guess.suggestedBodyPlan]?.a || 'something else'} — set Body plan to Automatic for better markers.`);
   }
 
   // Existing-rig sessions: the layout selectors (body plan / fingers / bone
@@ -5116,7 +5292,7 @@ async function applyAutoRig() {
 
     // Reload through the normal character pipeline: re-analyze, then merge
     // default/preloaded animations against the freshly rigged skeleton.
-    const file = new File([riggedBuffer], 'rigged.glb');
+    const file = new File([riggedBuffer], characterFilename || 'rigged.glb');
     autoRigRequest = null; // scene teardown may now cancel the old editor safely
     rememberRigUndo();
     await loadCharacterMeshFile(file, riggedBuffer, true);
@@ -5151,6 +5327,26 @@ async function applyAutoRig() {
 // ═══════════════════════════════════════════════════════════
 // CHARACTER STATUS BAR
 // ═══════════════════════════════════════════════════════════
+// One look at what the model is, with the three things that fix a wrong guess.
+function renderRigCard() {
+  const card = pageElement('rig-summary');
+  if (!card) return;
+  const rigged = !!skeletonInfo?.hasSkin && skeletonInfo.boneCount > 0;
+  card.hidden = !rigged;
+  if (!rigged) return;
+  const plan = skeletonInfo.health?.bodyPlan || 'humanoid', own = !!autoRigSourceGlbBuffer;
+  const confidence = own && Number.isFinite(lastAutoRigReport?.confidence) ? ` · confidence ${Math.round(lastAutoRigReport.confidence * 100)}%` : '';
+  document.getElementById('rig-summary-icon').textContent = BODY_PLANS[plan]?.icon || '🧍';
+  document.getElementById('rig-summary-title').textContent = bodyPlanLabel(plan);
+  document.getElementById('rig-summary-detail').textContent = `${skeletonInfo.boneCount} bones · ${own ? 'rigged for you' : 'its own skeleton'}${confidence}`;
+  document.getElementById('btn-rig-turn').hidden = !own;
+  document.getElementById('rig-plan-row').hidden = !own;
+  document.getElementById('btn-rig-adjust').hidden = !isServerAvailable;
+  const select = document.getElementById('rig-plan');
+  if (select) select.value = BODY_PLANS[plan] ? plan : 'humanoid';
+  card.classList.toggle('needs-review', own && lastAutoRigReport?.verdict === 'review');
+}
+
 function updateCharStatusBar(filename) {
   const bar = document.getElementById('char-status');
   const text = document.getElementById('char-status-text');
@@ -5197,6 +5393,10 @@ function clearCharacter() {
   animationsGlbBuffer = null;
   detectedAnimations = [];
   skeletonInfo = null;
+  renderRigCard();
+  globalThis.BuilderMotion?.forgetAll();
+  globalThis.BuilderMotion?.discard();
+  globalThis.BuilderMotion?.refresh();
   // animationEvents intentionally kept: markers survive character swaps and are
   // re-attached when the same clips get mapped again (see pruneAnimationEvents).
   updateTestLabMetrics();
@@ -5231,33 +5431,60 @@ function renderAnimationLibrary() {
   if (libSection) libSection.style.display = 'block';
   if (badge) badge.textContent = `${detectedAnimations.length} animation${detectedAnimations.length !== 1 ? 's' : ''}`;
 
-  container.innerHTML = '';
-  detectedAnimations.forEach(animName => {
-    const row = document.createElement('div');
+  const motion = globalThis.BuilderMotion;
+  const usedBy = new Map();
+  const use = (clip, what) => usedBy.set(clip, [...(usedBy.get(clip) || []), what]);
+  STANDARD_ANIM_KEYS.forEach(({ key, label }) => { const m = animMappings[key]; if (m && m.animName !== 'None') use(m.animName, label.replace(/ Loop$/, '')); });
+  customAnimations.forEach(c => { if (c.animName !== 'None' && c.keyTrigger?.length) use(c.animName, `key ${c.keyTrigger.map(keyCodeLabel).join(' / ')}`); });
+  const filter = document.getElementById('anim-filter');
+  if (filter) {
+    filter.hidden = detectedAnimations.length < 12;
+    filter.oninput = renderAnimationLibrary;
+  }
+  const wanted = filter && !filter.hidden ? filter.value.trim().toLowerCase() : '';
+  const shown = detectedAnimations.filter(name => !wanted || name.toLowerCase().includes(wanted) || (usedBy.get(name) || []).join(' ').toLowerCase().includes(wanted));
+
+  container.innerHTML = shown.length ? '' : '<p class="section-note" style="padding:8px 12px;margin:0;">No clip with that name.</p>';
+  shown.forEach(animName => {
+    const row = document.createElement('div'), safe = escapeHtml(animName), made = motion?.has(animName);
     row.className = 'anim-entry';
     row.setAttribute('data-anim', animName);
     row.innerHTML = `
-      <span class="anim-icon">▶</span>
-      <span class="anim-entry-name">${animName}</span>
-      <button class="btn-anim-delete" title="Remove this animation" data-anim="${animName}">✕</button>
+      <button type="button" class="anim-play" aria-label="Play ${safe}">▶</button>
+      <span class="anim-entry-name">${safe}</span>
+      ${usedBy.has(animName) ? `<span class="anim-use">${escapeHtml(usedBy.get(animName).join(', '))}</span>` : ''}
+      ${made ? '<button type="button" class="anim-edit" title="Change this animation">✎</button>' : ''}
+      <button type="button" class="btn-anim-delete" title="Remove this animation" aria-label="Remove ${safe}" data-anim="${safe}">✕</button>
     `;
     container.appendChild(row);
   });
 
+  container.querySelectorAll('.anim-edit').forEach(btn => btn.addEventListener('click', event => {
+    event.stopPropagation();
+    motion.edit(btn.closest('.anim-entry').dataset.anim);
+  }));
   container.querySelectorAll('.anim-entry').forEach(row => {
     row.addEventListener('click', (e) => {
       // If clicking the delete button, ignore play trigger
       if (e.target.closest('.btn-anim-delete')) return;
 
       if (autoRigState) {
-        showToast('Finish rig adjustment first — character is locked in T-pose.', true);
+        showToast('Finish the joint adjustment first — the character is held in its rest pose.', true);
         return;
       }
       const animName = row.dataset.anim;
       if (activeCharacter && activeCharacter.charCtrl) {
+        const stop = activeCharacter.charCtrl._previewAnim === animName;
         activeCharacter.charCtrl.state = window.S ? window.S.IDLE : 'IDLE';
-        activeCharacter.charCtrl._previewAnim = animName;
-        showToast(`Playing animation: ${animName}`);
+        activeCharacter.charCtrl._previewLocoSpeed = null;
+        activeCharacter.charCtrl._previewAnim = stop ? null : animName;
+        container.querySelectorAll('.anim-entry').forEach(other => {
+          const on = !stop && other === row;
+          other.classList.toggle('playing', on);
+          const icon = other.querySelector('.anim-play');
+          if (icon) icon.textContent = on ? '❚❚' : '▶';
+        });
+        if (!stop) motion?.frameCharacter();
       }
     });
   });
@@ -5287,12 +5514,20 @@ function autoMapAnimations() {
   savedAnimMappings = null;
   animMappings = {};
   STANDARD_ANIM_KEYS.forEach(stdKey => {
-    const previous = previousMappings[stdKey.key];
+    let previous = previousMappings[stdKey.key];
+    if (previous?.wanted && detectedAnimations.includes(previous.wanted.animName)) previous = previous.wanted;
     // Manual assignments (including None and legacy saved settings) survive
     // temporarily missing clips. Apply Rig loads a bare rig before its clips.
     // Only untouched automatic defaults may be replaced by keyword matching.
-    if (previous && (previous.autoMapped !== true || detectedAnimations.includes(previous.animName))) {
+    const present = detectedAnimations.includes(previous?.animName);
+    // A clip made for one body does not come along to the next one.
+    const leftBehind = !!previous?.generated && !present && detectedAnimations.length > 0;
+    if (previous && !leftBehind && (previous.autoMapped !== true || present)) {
       animMappings[stdKey.key] = { ...previous };
+      if (previous.autoMapped === true) { // same name, but this character's clip has its own length
+        const group = activeCharacter?.rawAnimationGroups?.find(g => cleanAnimName(g.name) === previous.animName);
+        if (group) Object.assign(animMappings[stdKey.key], { from: Math.round(group.from || 0), to: Math.round(group.to || 100) });
+      }
       return;
     }
 
@@ -5307,7 +5542,7 @@ function autoMapAnimations() {
     }
     // Note: if no keyword match is found, bestMatch stays 'None'.
     // The user can manually assign the animation in the Animations tab.
-    animMappings[stdKey.key] = { animName: bestMatch, from, to, autoMapped: true };
+    animMappings[stdKey.key] = { animName: bestMatch, from, to, autoMapped: true, ...(leftBehind ? { wanted: previous } : {}) };
   });
 
   applyAnimationsToController();
@@ -5363,7 +5598,8 @@ function renderAnimationsMappingTab() {
     const mapping = animMappings[stdKey.key] || { animName: 'None', from: 0, to: 100 };
 
     const row = document.createElement('div');
-    row.className = 'mapping-row';
+    row.className = 'mapping-row mapping-slot';
+    row.classList?.toggle('is-missing', mapping.animName === 'None');
 
     let optionsHtml = `<option value="None" ${mapping.animName === 'None' ? 'selected' : ''}>None</option>`;
     if (mapping.animName !== 'None' && !detectedAnimations.includes(mapping.animName)) {
@@ -5377,12 +5613,13 @@ function renderAnimationsMappingTab() {
     row.innerHTML = `
       <div class="mapping-row-header">
         <span class="mapping-label">${stdKey.label}</span>
-        <button class="btn-reset-single" data-anim-key="${stdKey.key}" title="Auto-map default">↺</button>
+        <button class="btn-reset-single" data-anim-key="${stdKey.key}" title="Match it by name again">↺</button>
       </div>
       <div class="mapping-fields">
         <select data-key="${stdKey.key}" class="mapping-select">
           ${optionsHtml}
         </select>
+        <button type="button" class="slot-play" data-play-key="${stdKey.key}" aria-label="Preview ${stdKey.label}" ${mapping.animName === 'None' ? 'disabled' : ''}>▶</button>
         <input type="number" class="frame-input frame-from" data-key="${stdKey.key}" placeholder="From" value="${mapping.from}">
         <input type="number" class="frame-input frame-to"   data-key="${stdKey.key}" placeholder="To"   value="${mapping.to}">
       </div>
@@ -5391,12 +5628,18 @@ function renderAnimationsMappingTab() {
     container.appendChild(row);
   });
 
+  const badge = pageElement('slots-badge');
+  if (badge) badge.textContent = `${STANDARD_ANIM_KEYS.filter(k => detectedAnimations.includes(animMappings[k.key]?.animName)).length} of ${STANDARD_ANIM_KEYS.length} ready`;
+  container.querySelectorAll('.slot-play').forEach(button => button.addEventListener('click', () => {
+    previewMappedAnimation(button.dataset.playKey);
+    globalThis.BuilderMotion?.frameCharacter();
+  }));
   container.querySelectorAll('.mapping-select').forEach(select => {
     select.addEventListener('change', (e) => {
       const key = e.target.dataset.key;
       const animName = e.target.value;
-      animMappings[key].animName = animName;
-      animMappings[key].autoMapped = false;
+      animMappings[key] = { ...animMappings[key], animName, autoMapped: false, generated: !!globalThis.BuilderMotion?.has(animName), ranged: false };
+      delete animMappings[key].wanted;
       if (animName !== 'None') {
         const group = activeCharacter && activeCharacter.rawAnimationGroups.find(g => cleanAnimName(g.name) === animName);
         if (group) {
@@ -5417,6 +5660,7 @@ function renderAnimationsMappingTab() {
       const key = e.target.dataset.key;
       const val = parseInt(e.target.value) || 0;
       animMappings[key].autoMapped = false;
+      animMappings[key].ranged = true;
       if (e.target.classList.contains('frame-from')) animMappings[key].from = val;
       else animMappings[key].to = val;
       applyAnimationsToController();
@@ -5721,6 +5965,7 @@ function formatAnimationEventsForExport(indent = '      ') {
 }
 
 function renderCustomAnimationsTab() {
+  renderControlsTooltip(); // it lists the actions this character can play
   const container = document.getElementById('custom-animations-list');
   container.innerHTML = '';
 
@@ -5729,9 +5974,12 @@ function renderCustomAnimationsTab() {
     row.className = 'mapping-row custom-anim-row';
 
     let optionsHtml = `<option value="None">None</option>`;
+    if (cust.animName !== 'None' && !detectedAnimations.includes(cust.animName)) {
+      optionsHtml += `<option value="${escapeHtml(cust.animName)}" selected>${escapeHtml(cust.animName)} — not in this character</option>`;
+    }
     detectedAnimations.forEach(det => {
       const selected = det === cust.animName ? 'selected' : '';
-      optionsHtml += `<option value="${det}" ${selected}>${det}</option>`;
+      optionsHtml += `<option value="${escapeHtml(det)}" ${selected}>${escapeHtml(det)}</option>`;
     });
 
     row.innerHTML = `
@@ -5835,6 +6083,7 @@ function clearAllAnimations() {
       // every later merge and from the GLB export.
       detectedAnimations.forEach(name => deletedAnimationNames.add(name));
       detectedAnimations = [];
+      globalThis.BuilderMotion?.forgetAll();
 
       // Clear all mappings
       Object.keys(animMappings).forEach(key => {
@@ -6270,6 +6519,10 @@ function keyCodeLabel(code) {
   return String(code).replace(/^Key/, '').replace(/^Digit/, '').replace(/^Numpad/, 'Num ');
 }
 
+// Custom actions survive a change of character; only those whose clip the
+// current one has can be played, listed or exported.
+const playableCustomActions = () => customAnimations.filter(c => detectedAnimations.includes(c.animName));
+
 // The viewport cheat-sheet follows the current bindings (it used to stay on
 // the defaults after remapping).
 function renderControlsTooltip() {
@@ -6281,7 +6534,7 @@ function renderControlsTooltip() {
     [move, 'Move character'], [labels('SPRINT'), 'Sprint Toggle'], [labels('CROUCH'), 'Crouch Toggle'],
     [labels('JUMP'), 'Jump / Double Jump'], [labels('ROLL'), 'Dodge Roll'], [labels('PUNCH'), 'Attack Punch'],
     [labels('SPELL'), 'Cast Spell'], [labels('INTERACT'), 'Interact'],
-    ...customAnimations.filter(c => c.keyTrigger?.length).map(c => [c.keyTrigger.map(keyCodeLabel).join(' / '), c.name.replace(/_/g, ' ').toLowerCase()]),
+    ...playableCustomActions().filter(c => c.keyTrigger?.length).map(c => [c.keyTrigger.map(keyCodeLabel).join(' / '), c.name.replace(/_/g, ' ').toLowerCase()]),
   ];
   grid.innerHTML = rows.map(([keys, text]) => `<span class="key-cap">${escapeHtml(keys)}</span><span>${escapeHtml(text)}</span>`).join('');
 }
@@ -6509,7 +6762,7 @@ function buildCharacterPreset(exportMode = selectedExportMode()) {
     keys: keyBindings,
     config: fullPhysicsConfig(),
     animations,
-    customActions: customAnimations.filter(c => c.animName !== 'None')
+    customActions: playableCustomActions()
       .map(c => ({ name: c.name, clip: c.animName, keys: [...(c.keyTrigger || [])] })),
     animationEvents: events,
   };
@@ -6755,6 +7008,7 @@ async function downloadControllerFile() {
 function exportPackageReadme(preset, exportMode) {
   const files = [`assets/${preset.character.filename}`];
   if (exportMode === 'runtime') files.push(`assets/${preset.character.animationsFilename}`);
+  files.push('assets/smoke.png                   Dust under the feet');
   return `BJS Character Controller — exported character
 =============================================
 
@@ -6845,6 +7099,8 @@ async function downloadExportPackage() {
     } else {
       entries.push({ name: `assets/${preset.character.filename}`, data: await buildCharacterGlbBuffer() });
     }
+    const dust = await fetch('assets/smoke.png').then(r => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
+    if (dust) entries.push({ name: 'assets/smoke.png', data: dust });
     entries.push({ name: 'js/custom-character-controller.js', data: await buildBakedControllerSource() });
     entries.push({ name: 'character.preset.json', data: JSON.stringify(preset, null, 2) });
     entries.push({ name: 'index.html', data: exportPackageIndexHtml() });
@@ -6968,6 +7224,7 @@ function downloadBuilderConfigFile() {
       standardMappings: animMappings,
       customActions: customAnimations,
       events: animationEvents,
+      ...(globalThis.BuilderMotion?.recipes().length ? { generated: globalThis.BuilderMotion.recipes() } : {}),
     },
   };
 
@@ -7046,6 +7303,8 @@ function normalizeImportedAnimationMappings(value) {
       from: Number.isFinite(Number(incoming?.from)) ? Number(incoming.from) : 0,
       to: Number.isFinite(Number(incoming?.to)) ? Number(incoming.to) : 100,
       autoMapped: incoming.autoMapped === true,
+      ...(incoming.generated === true ? { generated: true } : {}),
+      ...(incoming.ranged === true ? { ranged: true } : {}),
     };
   });
   return result;
@@ -7057,7 +7316,8 @@ function normalizeImportedCustomActions(value) {
     .filter(item => item && typeof item === 'object')
     .map((item, index) => ({
       name: String(item.name || `CUSTOM_ACTION_${index + 1}`).toUpperCase().replace(/[^A-Z0-9_]/g, ''),
-      animName: item.animName && (item.animName === 'None' || detectedAnimations.length === 0 || detectedAnimations.includes(item.animName)) ? item.animName : 'None',
+      // A clip this character lacks keeps its name: it plays again with one that has it.
+      animName: typeof item.animName === 'string' && item.animName ? item.animName : 'None',
       keyTrigger: Array.isArray(item.keyTrigger) ? item.keyTrigger.map(String) : [],
     }));
 }
@@ -7137,6 +7397,9 @@ async function importBuilderConfigFile(file) {
     customAnimations = normalizeImportedCustomActions(importedAnimations.customActions);
     animationEvents = normalizeImportedAnimationEvents(importedAnimations.events);
 
+    const generated = Array.isArray(importedAnimations.generated) ? importedAnimations.generated
+      .filter(g => g && typeof g.name === 'string' && g.name.length <= 80 && Array.isArray(g.request?.steps) && g.request.steps.length <= 24).slice(0, 200) : [];
+    if (generated.length) await globalThis.BuilderMotion?.regenerate(generated);
     autoMapAnimations();
     refreshBuilderAfterConfigImport();
     showToast(warnings.length ? `Imported ${file.name} with ${warnings.length} corrected field(s)` : `Imported ${file.name}`);

@@ -25,46 +25,31 @@
 
       <!-- Header -->
       <div class="sidebar-header">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
-          <div>
-            <h1>BJS Character Controller</h1>
-            <p>Custom Character Controller Builder &amp; Exporter (BETA)</p>
-          </div>
-          <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-            <label class="mode-toggle" title="Show expert controls: posture sliders, pivot axes, bone tree, rig options and config files.">
-              <input type="checkbox" id="toggle-advanced-mode"> Advanced
-            </label>
-            <!-- Server status badge -->
-            <span id="server-badge" class="server-badge offline" title="Server status">
-              <span class="server-badge-dot"></span>
-              <span id="server-badge-label">Offline</span>
-            </span>
-            <button id="btn-reset-all" class="btn-delete"
-              style="font-size:0.72rem;padding:6px 10px;border:1px solid rgba(239,68,68,0.2);background:rgba(239,68,68,0.05);color:#fca5a5;border-radius:var(--r-sm);white-space:nowrap;">
-              Reset All
-            </button>
-          </div>
+        <div class="header-title">
+          <h1>BJS Character Controller</h1>
+          <p>Rig · Animate · Play · Export</p>
         </div>
-        <!-- Auto-save notice -->
-        <div
-          style="margin-top:10px;padding:7px 10px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.07);border-radius:6px;font-size:0.72rem;color:var(--text-secondary);display:flex;align-items:center;gap:6px;">
-          <svg viewBox="0 0 24 24" style="width:13px;height:13px;fill:#6ee7b7;flex-shrink:0;">
-            <path
-              d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 14l-4-4 1.41-1.41L10 13.17l6.59-6.59L18 8l-8 8z" />
-          </svg>
-          <span>Settings save automatically (keys, physics, animation mapping). Model files are not stored — keep
-            your originals. <strong style="color:#fca5a5;">Reset All</strong> restores defaults.</span>
+        <div class="header-tools">
+          <label class="mode-toggle" title="Show expert controls: posture sliders, pivot axes, bone tree, rig options, frame ranges and config files.">
+            <input type="checkbox" id="toggle-advanced-mode"> Advanced
+          </label>
+          <span id="server-badge" class="server-badge offline" title="Server status">
+            <span class="server-badge-dot"></span>
+            <span id="server-badge-label">Offline</span>
+          </span>
+          <button id="btn-reset-all" class="header-reset" aria-label="Reset all settings"
+            title="Reset all settings to their defaults. Keys, physics and animation mapping are saved automatically; model files are not stored.">↺ Reset</button>
         </div>
       </div>
 
       <!-- Tab Navigation -->
       <nav class="tabs-nav">
-        <button class="tab-btn active" data-tab="model">Import &amp; Rig</button>
+        <button class="tab-btn active" data-tab="model">Character</button>
         <button class="tab-btn" data-tab="animations">Animate</button>
-        <button class="tab-btn" data-tab="mapping">Input Mapping</button>
+        <button class="tab-btn" data-tab="mapping">Keys</button>
         <button class="tab-btn" data-tab="keys">Controller</button>
         <button class="tab-btn" data-tab="physics">Physics</button>
-        <button class="tab-btn" data-tab="export">Validate &amp; Export</button>
+        <button class="tab-btn" data-tab="export">Export</button>
       </nav>
 
       <!-- ═══ TABS CONTENT ═══ -->
@@ -103,26 +88,19 @@
 
           <!-- 1a. CHARACTER MESH -->
           <div class="settings-section">
-            <h3>Character Mesh</h3>
-            <p style="margin-bottom:12px;">
-              Import your character <strong style="color:var(--text-primary);">.glb</strong> file.
-              Can contain mesh only, skeleton only, or both. Animations are optional here.
-            </p>
+            <h3>Your character</h3>
             <div class="dropzone" id="dropzone-character">
               <svg viewBox="0 0 24 24">
                 <path
-                  d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5c-1.38 0-2.5-1.12-2.5-2.5s1.12-2.5 2.5-2.5 2.5 1.12 2.5 2.5-1.12 2.5-2.5 2.5z" />
+                  d="M12 1.8 21 6.9v10.2l-9 5.1-9-5.1V6.9zm0 2.3L6.1 7.4 12 10.8l5.9-3.4zM5 9.1v6.8l6 3.4v-6.8zm14 0-6 3.4v6.8l6-3.4z" />
               </svg>
-              <p>Drag &amp; drop <strong>.glb</strong> or <strong>.fbx</strong> character here</p>
-              <span>or click to browse · extra files are added as animations · you can also drop onto the 3D view</span>
-              <p style="margin-top:10px;color:var(--text-secondary);">Recommended: <a href="https://www.mixamo.com"
-                  target="_blank" style="color:var(--accent);text-decoration:underline;"><strong>Mixamo</strong></a>
-                Rigged Models</p>
+              <p>Drop any 3D model here — <strong>.glb</strong> or <strong>.fbx</strong></p>
+              <span>people, animals, birds, insects, fish, creatures, objects · with or without a skeleton · or click to browse</span>
               <input type="file" id="char-file-input" accept=".glb,.fbx" multiple style="display:none;">
             </div>
             <label class="import-option-row"
               title="Meshes without a skeleton are stood up facing forward, placed on the ground, rigged and animated automatically. Use Generate Skeleton (Auto-Rig) afterwards to review the joints.">
-              <input type="checkbox" id="autorig-on-import" checked> Auto-rig &amp; place meshes without a skeleton
+              <input type="checkbox" id="autorig-on-import" checked> Rig it automatically when it has no skeleton
             </label>
 
             <!-- Character status badge -->
@@ -134,6 +112,31 @@
               </svg>
               <span id="char-status-text">No character loaded</span>
               <button id="btn-clear-character" class="btn-clear" title="Remove character">✕</button>
+            </div>
+
+            <!-- What the model is, and the fixes for a wrong guess -->
+            <div id="rig-summary" class="rig-summary" hidden>
+              <span id="rig-summary-icon" class="rig-summary-icon" aria-hidden="true">🧍</span>
+              <div class="rig-summary-text">
+                <strong id="rig-summary-title"></strong>
+                <span id="rig-summary-detail"></span>
+              </div>
+              <button type="button" id="btn-rig-animate" class="motion-go">Animate it</button>
+              <div class="rig-summary-fixes">
+                <button type="button" id="btn-rig-adjust" class="motion-chip">Adjust joints</button>
+                <button type="button" id="btn-rig-turn" class="motion-chip" title="Turn it round and rig it again">⟲ It faces backwards</button>
+                <label id="rig-plan-row" class="motion-chip" title="Rig it again as another kind of body">It is a
+                  <select id="rig-plan">
+                    <option value="humanoid">Person</option>
+                    <option value="quadruped">Four-legged animal</option>
+                    <option value="bird">Bird</option>
+                    <option value="multiped">Many-legged creature</option>
+                    <option value="serpent">Snake / worm</option>
+                    <option value="fish">Fish</option>
+                    <option value="object">Object</option>
+                  </select>
+                </label>
+              </div>
             </div>
 
             <!-- Character Scale & Pivot Controls -->
@@ -327,12 +330,17 @@
                   </p>
                   <div id="autorig-diagnostics" class="autorig-diagnostics" role="status" aria-live="polite" style="display:none;"></div>
                   <label class="autorig-symmetry-row" style="display:block; margin-bottom:8px;"
-                    title="Skeleton anatomy. Automatic detects humanoids and four-legged animals from the mesh.">
+                    title="Skeleton anatomy. Automatic works it out from the mesh.">
                     Body plan
                     <select id="autorig-body-plan" style="width:100%; margin-top:4px;">
                       <option value="auto">✨ Automatic</option>
-                      <option value="humanoid">🧍 Humanoid (biped)</option>
-                      <option value="quadruped">🐾 Animal (quadruped)</option>
+                      <option value="humanoid">🧍 Person (biped)</option>
+                      <option value="quadruped">🐾 Four-legged animal</option>
+                      <option value="bird">🐦 Bird</option>
+                      <option value="multiped">🕷️ Many-legged creature</option>
+                      <option value="serpent">🐍 Snake / worm</option>
+                      <option value="fish">🐟 Fish</option>
+                      <option value="object">📦 Object</option>
                     </select>
                   </label>
                   <label class="autorig-symmetry-row" style="display:block; margin-bottom:8px;"
@@ -430,27 +438,107 @@
             </div>
           </div>
 
-          <!-- 1c. ANIMATION SET -->
-          <div class="settings-section">
-            <h3>Animation Set</h3>
-            <p style="margin-bottom:12px;">
-              Import an animations <strong style="color:var(--text-primary);">.glb</strong> file. The server
-              will retarget &amp; merge it with your character mesh using gltf-transform.
-              <span id="server-offline-warn" class="offline-warn" style="display:none;">
-                ⚠ Server offline — animations will be used as-is without retargeting.
-              </span>
-            </p>
+        </div>
+        <!-- END panel-model -->
 
-            <div class="two-dropzone-actions">
-              <div class="dropzone dropzone-sm" id="dropzone-animations">
-                <svg viewBox="0 0 24 24">
-                  <path
-                    d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z" />
-                </svg>
-                <p>Import animations <strong>.glb</strong> / <strong>.fbx</strong> — one or many files</p>
-                <span>Choose to replace or merge current animations</span>
-                <input type="file" id="anim-file-input" accept=".glb,.fbx" multiple style="display:none;">
+        <!-- ══════════════════════════════════════
+             2. ANIMATIONS MAPPING TAB
+        ══════════════════════════════════════ -->
+        <div class="tab-panel" id="panel-animations">
+          <!-- 2a. MOTION STUDIO -->
+          <section class="settings-section motion-studio" id="motion-studio" aria-labelledby="motion-heading">
+            <div class="motion-head">
+              <h3 id="motion-heading">Create an animation</h3>
+              <span class="motion-body" id="motion-body" title="What the generator sees in your model" hidden></span>
+            </div>
+
+            <div id="motion-empty" class="motion-empty">
+              <p>Load a character first. A model without a skeleton is rigged for you.</p>
+              <button type="button" class="btn-action btn-secondary" id="motion-empty-go">Choose a character</button>
+            </div>
+
+            <div id="motion-ready" hidden>
+              <form id="motion-form" class="motion-form" autocomplete="off">
+                <input type="text" id="motion-prompt" class="motion-prompt" maxlength="240" spellcheck="false"
+                  aria-label="Describe the animation" aria-describedby="motion-hint"
+                  placeholder="Say what it does… walk sadly while waving">
+                <button type="submit" class="motion-go">Create</button>
+              </form>
+              <div id="motion-ideas" class="chip-row" aria-label="Ideas"></div>
+              <p id="motion-hint" class="motion-hint">English or español. Join moves with commas, “then” or “while”; add a mood, a side, “3 times” or “for 5 seconds”.</p>
+
+              <div id="motion-result" class="motion-result" aria-live="polite" hidden>
+                <div class="motion-result-head">
+                  <button type="button" id="motion-play" class="motion-play" aria-label="Play the preview">▶</button>
+                  <div>
+                    <strong id="motion-title"></strong>
+                    <span id="motion-meta"></span>
+                  </div>
+                  <button type="button" id="motion-discard" class="btn-clear" title="Discard" aria-label="Discard this animation">✕</button>
+                </div>
+                <p id="motion-summary" class="motion-summary"></p>
+                <ul id="motion-notes" class="motion-notes"></ul>
+                <div class="motion-only-clip">
+                  <div class="motion-tweaks">
+                    <label>Energy <input type="range" id="motion-energy" min="0.2" max="1.8" step="0.1" value="1"></label>
+                    <label>Speed <input type="range" id="motion-tempo" min="0.5" max="1.8" step="0.05" value="1"></label>
+                    <label>Mood <select id="motion-mood"></select></label>
+                    <div class="motion-toggles">
+                      <button type="button" id="motion-dice" class="motion-chip" title="Same move, slightly different">🎲 Variation</button>
+                      <button type="button" id="motion-mirror" class="motion-chip" aria-pressed="false" title="Swap left and right">⇄ Mirror</button>
+                      <label class="motion-chip"><input type="checkbox" id="motion-loop"> Loop</label>
+                    </div>
+                  </div>
+                  <div class="motion-save">
+                    <label>Name <input type="text" id="motion-name" maxlength="60" spellcheck="false"></label>
+                    <label>Use it for <select id="motion-slot"></select></label>
+                    <button type="button" id="motion-save" class="btn-action">Save animation</button>
+                  </div>
+                </div>
               </div>
+
+              <details class="motion-catalog" id="motion-catalog">
+                <summary>Browse all <span id="motion-catalog-count">0</span> moves</summary>
+                <div id="motion-catalog-list"></div>
+              </details>
+
+              <div class="motion-set">
+                <div>
+                  <strong>Full move set</strong>
+                  <p>Idle, walk, run, jump, attack… made for this body, ready to play.</p>
+                </div>
+                <label class="motion-set-mood">Style <select id="motion-set-mood"></select></label>
+                <button type="button" id="motion-set" class="motion-go">Generate</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- 2b. ANIMATION LIBRARY -->
+          <div class="settings-section" id="section-anim-library" style="display:none;">
+            <h3 class="section-head">
+              <span>
+                Library
+                <span class="bone-count-badge" id="anim-count-badge">0 animations</span>
+              </span>
+              <button id="btn-clear-all-anims" class="btn-delete btn-small">Clear all</button>
+            </h3>
+            <input type="search" id="anim-filter" class="anim-filter" placeholder="Find a clip…" aria-label="Find a clip" hidden>
+            <div id="anim-library" class="anim-library"></div>
+          </div>
+
+          <!-- 2c. IMPORT CLIPS -->
+          <div class="settings-section">
+            <h3>Import clips</h3>
+            <div class="dropzone dropzone-sm" id="dropzone-animations">
+              <svg viewBox="0 0 24 24">
+                <path
+                  d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z" />
+              </svg>
+              <p>Drop <strong>.glb</strong> / <strong>.fbx</strong> clips (Mixamo, mocap…) — fitted to your character</p>
+              <span>one or many files · replace or merge
+                <span id="server-offline-warn" class="offline-warn" style="display:none;">⚠ Server offline — retargeted in the browser.</span>
+              </span>
+              <input type="file" id="anim-file-input" accept=".glb,.fbx" multiple style="display:none;">
             </div>
 
             <!-- Merge progress -->
@@ -462,47 +550,35 @@
             </div>
           </div>
 
-          <!-- 1d. ANIMATION LIBRARY -->
-          <div class="settings-section" id="section-anim-library" style="display:none;">
-            <h3 style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
-              <span>
-                Animation Library
-                <span class="bone-count-badge" id="anim-count-badge">0 animations</span>
-              </span>
-              <button id="btn-clear-all-anims" class="btn-delete"
-                style="font-size:0.7rem;padding:4px 8px;border:1px solid rgba(239,68,68,0.2);background:rgba(239,68,68,0.05);color:#fca5a5;border-radius:var(--r-sm);cursor:pointer;white-space:nowrap;">
-                Clear All
-              </button>
+          <!-- 2d. WHAT THE CONTROLLER PLAYS -->
+          <div class="settings-section collapsible-section">
+            <h3 class="collapsible-header" data-target="slots-content">
+              Controller moves
+              <span class="bone-count-badge" id="slots-badge"></span>
+              <span class="chevron">▸</span>
             </h3>
-            <div id="anim-library" class="anim-library"></div>
-            <button class="btn-add-anim" id="btn-add-single-anim" style="margin-top:10px;">
-              <svg viewBox="0 0 24 24" style="width:14px;height:14px;fill:currentColor;">
-                <path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z" />
-              </svg>
-              Add Single Animation File
-              <input type="file" id="single-anim-file-input" accept=".glb,.fbx"
-                style="display:none;position:absolute;pointer-events:none;">
-            </button>
-          </div>
-
-        </div>
-        <!-- END panel-model -->
-
-        <!-- ══════════════════════════════════════
-             2. ANIMATIONS MAPPING TAB
-        ══════════════════════════════════════ -->
-        <div class="tab-panel" id="panel-animations">
-          <div class="settings-section">
-            <h3>Standard Animations</h3>
-            <p style="margin-bottom:14px;">
-              Map character controller locomotion and actions to your GLB animation groups.
+            <div id="slots-content" class="collapsible-body collapsed">
+            <p class="section-note">
+              Which clip plays when the character stands, walks, jumps… Matched by name; change any of them.
             </p>
             <div id="animations-mapping-list" class="mapping-list">
               <!-- Dynamically populated -->
             </div>
+            </div>
           </div>
 
           <div class="settings-section">
+            <h3>Actions on a key</h3>
+            <p class="section-note">
+              Your own moves, each on its key. A clip whose name ends in <code>_Loop</code> keeps going until the character moves.
+            </p>
+            <div id="custom-animations-list" class="custom-animation-list">
+              <!-- Dynamically populated -->
+            </div>
+            <button class="btn-add-anim" id="btn-add-custom-anim">+ Add an action</button>
+          </div>
+
+          <div class="settings-section adv-only">
             <h3>Animation Events</h3>
             <p style="margin-bottom:10px;">
               Add gameplay markers for footsteps, hits, casts, sounds and particles.
@@ -514,17 +590,6 @@
             <div id="animation-events-editor" class="animation-events-editor">
               <!-- Dynamically populated -->
             </div>
-          </div>
-
-          <div class="settings-section">
-            <h3>Custom Animations</h3>
-            <p style="margin-bottom:10px;">
-              Add custom action animations and map triggers to them.
-            </p>
-            <div id="custom-animations-list" class="custom-animation-list">
-              <!-- Dynamically populated -->
-            </div>
-            <button class="btn-add-anim" id="btn-add-custom-anim">+ Add Custom Action</button>
           </div>
         </div>
 
@@ -963,6 +1028,9 @@
         <span>Server offline — GLB loading active &nbsp;·&nbsp; <code>npm start</code> for FBX/Auto-Rig</span>
       </div>
 
+      <!-- Toast notifications (stacked over the 3D view, never over the controls) -->
+      <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
       <!-- Auto-rig mode viewport UI -->
       <div id="autorig-viewport-ui" style="display:none;">
         <div class="autorig-mode-badge">
@@ -1069,8 +1137,8 @@
       </div>
 
       <!-- Controls tooltip -->
-      <div class="keyboard-controls-tooltip">
-        <h4>Playground controls</h4>
+      <details class="keyboard-controls-tooltip" open>
+        <summary>Playground controls</summary>
         <div class="controls-grid" id="controls-grid">
           <span class="key-cap">W A S D</span>
           <span>Move character</span>
@@ -1089,7 +1157,7 @@
           <span class="key-cap">F</span>
           <span>Interact</span>
         </div>
-      </div>
+      </details>
     </div>
   </div>
 
@@ -1139,9 +1207,6 @@
     </div>
   </div>
 
-  <!-- Toast notifications (stacked) -->
-  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
-
   <dialog id="drop-intent-dialog" class="custom-confirm-card animation-import-dialog" aria-labelledby="drop-intent-title"
     aria-describedby="drop-intent-message">
     <form method="dialog">
@@ -1157,12 +1222,8 @@
     </form>
   </dialog>
 
-  <!-- Shared token bridge -->
+  <!-- Small reset buttons -->
   <style>
-    :root {
-      --text-muted: var(--text-muted, #5c6475);
-    }
-
     .btn-reset-single {
       width: 18px;
       height: 18px;
@@ -1247,6 +1308,7 @@
   <!-- Builder & Controller Scripts -->
   <script src="js/character-controller.js?v=2.5.0"></script>
   <script src="js/core/builder.js?v=2.5.0"></script>
+  <script src="js/core/motion-panel.js?v=2.5.0"></script>
 
 </body>
 

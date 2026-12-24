@@ -28,7 +28,9 @@ An advanced third-person character locomotion and physics framework built with *
 *   **Implicit Self-Collision Prevention**: Prevents parent-capsule jitter by automatically disabling collision checks (`checkCollisions = false`) on imported character visual meshes.
 *   **Mobile Touch Support**: Responsive virtual joystick and customizable glassmorphism action buttons.
 *   **Gamepad Support**: Analog movement with configurable dead zone and edge-triggered jump, roll, sprint, crouch and action buttons.
-*   **Production Rigging Pipeline**: Human and quadruped analysis, body-mesh selection, editable canonical bone assignment, topology-aware auto-rigging, quality diagnostics and deterministic animation retargeting.
+*   **Motion Studio**: Write what the character should do, in English or Spanish ("walk sadly while waving, then jump twice"), and get a finished animation for that very body. It runs in the page: no server, no account, nothing uploaded.
+*   **Auto-Rig for Any Body**: People, four-legged animals, birds, insects and spiders, snakes, fish and plain objects are recognised, rigged and given a move set of their own without a single option.
+*   **Production Rigging Pipeline**: Body-mesh selection, editable canonical bone assignment, topology-aware weights, quality diagnostics and deterministic animation retargeting.
 *   **Air Dash (Mid-Air Roll)**: Perform a responsive dodge roll in mid-air with a horizontal speed boost and a 55% jump-power vertical hop (available if Double Jump is enabled, works even after double jumping).
 *   **Action Interrupt Roll**: Pressing Roll immediately interrupts active attack combos or spell casts for instant responsiveness.
 *   **Roll Cooldown & HUD Feedback**: A 1.1s cooldown prevents roll spamming, displaying a "DODGE COOLDOWN" HUD warning when pressed too early.
@@ -358,6 +360,9 @@ The `js/` directory is organized into subfolders by role:
 - **`js/ui/custom-pointer.js`** — Spring-damper trailing cursor ring. Optional.
 - **`js/examples/`** — Ready-to-run setup templates (`app.js`, `app-minimal.js`, `app-complex.js`).
 - **`js/core/builder.js`** — Powers `builder.html`, the visual configuration tool (see below).
+- **`js/core/motion/`** — The motion engine: prompt parser, action vocabulary, body solvers and glTF writer. Dependency-free ES modules that run in the browser and in Node (`createMotionStudio` in `index.mjs`). `js/core/motion-panel.js` is its interface in the Builder.
+- **`js/core/autorig_api.mjs`**, **`js/core/autorig_creature.mjs`** — Auto-Rig: people, and everything else.
+- **`js/core/merge_api.mjs`** — Retargeting and GLB merging.
 
 ### ⚙️ `setupCharacter` (scene, camera and physics provided by your app)
 `createCharacter` is a thin wrapper around `setupCharacter(scene, camera, usePhysics, options)`, which the app templates use through a `loadCharacter` helper together with `initPhysics`. It supports model paths, spawn locations, bounding ellipsoids, controls, presets and animations:
@@ -454,12 +459,12 @@ To run the local server which powers advanced skeletal retargeting, GLB animatio
 
 | Tab | What it does |
 |---|---|
-| **Import & Rig** | Import GLB/FBX, choose the deforming body meshes, adjust transforms and bind pose, inspect skeleton health, edit canonical bone assignments and generate or rebuild rigs |
-| **Animate** | Auto-match animation names, preview clips, define gameplay frame markers and add custom triggered actions |
-| **Input Mapping** | Remap keyboard/gameplay actions and restore individual defaults |
+| **Character** | Import GLB/FBX, choose the deforming body meshes, adjust transforms and bind pose, inspect skeleton health, edit canonical bone assignments and generate or rebuild rigs |
+| **Animate** | Create animations from a sentence, generate a full move set, import clips, preview them, choose what the controller plays, mark gameplay frames and add custom actions |
+| **Keys** | Remap keyboard/gameplay actions and restore individual defaults |
 | **Controller** | Apply presets, use the live test lab, and tune movement, camera and feel |
 | **Physics** | Configure collision, gravity, jumping, grounding, slopes and Havok/kinematic behaviour |
-| **Validate & Export** | Readiness checklist (character, skeleton, core animations, offline limits) with one-click fixes, then **Download everything (.zip)** or the individual files |
+| **Export** | Readiness checklist (character, skeleton, core animations, offline limits) with one-click fixes, then **Download everything (.zip)** or the individual files |
 
 Builder preferences auto-save locally for editing convenience. Exported runtime controllers do not inherit that storage unless the application explicitly enables `persistPreferences`.
 
@@ -471,7 +476,7 @@ Builder preferences auto-save locally for editing convenience. Exported runtime 
 
 ### 💀 FBX Direct Import & Bind-Pose Posture Tuning
 
-When running the NodeJS backend, the **Import & Rig** tab offers advanced rigging, conversion, and alignment utilities:
+When running the NodeJS backend, the **Character** tab offers advanced rigging, conversion, and alignment utilities:
 
 *   **Direct FBX Support**: Drag-and-drop `.fbx` character models and animation files. The server auto-converts them to `.glb` under-the-hood (using `fbx_api.mjs`), fixing materials and flattening the `RootNode` transformation to avoid rotation/scale offset issues.
 *   **Scale & Pivot Offsets**: Fine-tune character sizing using uniform scaling or independent X, Y, and Z scaling. Adjust the pivot offset (X, Y, Z) and use the **Pivot to Ground** helper to easily snap a character's feet to the ground level.
@@ -484,16 +489,17 @@ When running the NodeJS backend, the **Import & Rig** tab offers advanced riggin
 
 | Decision | How it is made |
 |---|---|
-| Humanoid or animal | **Body plan: Automatic** uses the analysis' detected body plan (the joints are re-analysed once for that layout) |
+| Kind of body | **Body plan: Automatic** tells person, four-legged animal, bird, many-legged creature, snake, fish and object apart from the shape alone, whatever the size, heading or proportions |
+| Which way is front | Found from the anatomy (toes, hocks, neck, head, tail, pincers…). If it is wrong, one click turns the model |
 | Number of fingers | **Hand fingers: Automatic** adopts the digit count detected on both hands; unresolved hands keep solid weights |
 | Rig or ask | When the analysis is unsure (`verdict: 'review'`), nothing is rigged blindly: the joint editor opens with only the doubtful joints shown as **red** markers and listed as chips that frame the camera on them. Confident results are applied directly |
 | After the rig | The server's skin report (confidence, review joints, reasons) is shown as a notification; a rig the server flags offers **Review joints**, every rig offers **Undo** |
 
-Explicit choices (Humanoid/Animal, 0–5 fingers) still override the detection. Expert settings (skeleton naming, symmetric editing, auto-depth, snap/swap, finger skinning mode, pose profiling, twist bones — on by default — bone-aligned orientation, layout presets) live under **More rig options**. **↶ Undo last rig** restores the static mesh or the previous skeleton. **Batch auto-rig** runs the same pipeline per file (layout detected per file) and downloads one `.zip` with a `batch-report.json`.
+Explicit choices (body plan, 0–5 fingers) still override the detection. Expert settings (skeleton naming, symmetric editing, auto-depth, snap/swap, finger skinning mode, pose profiling, twist bones — on by default — bone-aligned orientation, layout presets) live under **More rig options**. **↶ Undo last rig** restores the static mesh or the previous skeleton. **Batch auto-rig** runs the same pipeline per file (layout detected per file) and downloads one `.zip` with a `batch-report.json`.
 
-Manual flow — **Import & Rig → Skeleton → Generate Skeleton (Auto-Rig)**:
+Manual flow — **Character → Skeleton → Generate Skeleton (Auto-Rig)**:
 
-1. Choose exactly which meshes form the deforming body. Automatic selection excludes likely floors, props and accessories; manual selection is available for ambiguous assets. The server then analyzes the selected vertex cloud — not just the bounding box — and selects a humanoid or quadruped body plan.
+1. Choose exactly which meshes form the deforming body. Automatic selection excludes likely floors, props and accessories; manual selection is available for ambiguous assets. The server then analyzes the selected vertex cloud — not just the bounding box — and selects the body plan.
 2. For humanoids it proposes Mixamo-named joint positions: it detects the crotch (where the body splits into legs), shoulder height, hand positions (works for both **T-pose and A-pose** meshes), per-leg offsets, and follows hunched spines.
    For meshes in **non-standard poses** (crouching, sitting, action poses) a pose-independent topology pass kicks in automatically: the mesh is voxelized, the interior is filled (works on non-watertight meshes), and the five extremities (head, hands, feet) are found on the geodesic graph and classified by body topology — legs merge far from the head, arms merge near it. Joints are placed along the detected limb centerlines.
 3. The builder enters a dedicated **rig viewport mode**: the character is isolated, draggable yellow joint markers appear, with Front/Side/Top camera presets (keys `1`/`2`/`3`) and optional **symmetric editing** (left ↔ right mirroring).
@@ -521,7 +527,57 @@ Applying an existing rig without moving its joints preserves the current scene, 
 
 **Joint orientation:** `boneOrientation: 'world'` (default) binds every joint with the world axes; `'aligned'` (builder checkbox *Bone-aligned joint orientation*) binds DCC/engine-style frames with +Y along the bone and +Z towards the front, which makes local roll meaningful for IK, twist drivers and external tools. Retargeted motion is identical for both. Every generated joint records its anatomical role in `extras.bjsCanonical`, so merges map naming presets such as Blender's `spine.001` or `f_index.01.L` exactly.
 
-Generate the skeleton in the mesh's actual pose. T/A-pose previews require an existing skin; they cannot reposition markers independently of an unskinned mesh. Asymmetric hand placement is preserved, and API symmetrization is explicitly enabled with `symmetrize: true`. Humanoid and quadruped templates still require inspection for unusual proportions, hidden anatomy or unsupported body plans.
+Generate the skeleton in the mesh's actual pose. T/A-pose previews require an existing skin; they cannot reposition markers independently of an unskinned mesh. Asymmetric hand placement is preserved, and API symmetrization is explicitly enabled with `symmetrize: true`. Unusual proportions and hidden anatomy still deserve a look before you apply the rig.
+
+#### Animals, creatures and objects
+
+The mesh is voxelized and filled, so open and self-intersecting meshes work too. Its limbs are read from two independent sources, a geodesic skeleton of the volume and horizontal slices of what stands on the ground, at several resolutions that have to agree.
+
+| Body plan | What it gets |
+|---|---|
+| Four-legged | Spine, neck and head, four legs with hocks and paws, tail, ears, and wings if it has them (dragons) |
+| Bird | Two legs, wings (folded or spread), neck, tail. Also two-legged dinosaurs |
+| Many legs | 3 to 6 pairs of legs, abdomen, claws and antennae |
+| Snake / worm | One chain along the whole body, straight or curved |
+| Fish | Spine and tail along the body |
+| Object | A stack of joints that squash, bend and stretch it: crates, swords, furniture |
+
+`test/creature-rig.test.mjs` checks 20 kinds of bodies with known anatomy at several headings and with random proportions, girth, mesh density, size and position. In the last measured run 3,600 random bodies were all recognised, with every joint within 13% of the body length of its true place and a mean worst joint of 4%. These bodies are synthetic: a sculpted model with fused legs, fur or clothes can still need a joint moved by hand, and the Builder asks when it is unsure.
+
+### ✨ Motion Studio (animations from a sentence)
+
+**Animate → Create an animation.** Type what the character does and press **Create**; it plays at once on your model.
+
+```text
+walk sadly while waving
+run, stop and bark twice
+sit down, drink a coffee and stand up
+camina como un zombi durante 5 segundos
+da tres saltos y luego celebra
+levanta el brazo izquierdo
+```
+
+*   **Understands**: actions, "then" / "while" / commas, how many times, how many seconds, left and right, direction and speed, 16 moods and characters (happy, sad, tired, old, robot, zombie, sneaky…), single body parts and typing mistakes. Whatever it does not understand is reported, never silently dropped.
+*   **Adjust live**: energy, speed, mood, variation, mirror and loop.
+*   **Full move set**: one click makes idle, walk, run, jump, attack and more for that body, already assigned to the controller, in the style you choose.
+*   **Every body has its own repertoire**: 157 moves for people and 59 for creatures. Each body is offered only what it can do: a snake coils and strikes, a fish swims, a crate bounces.
+*   **Editable later**: saved clips keep their recipe inside the GLB (`extras.bjsMotion`).
+
+People move with animator-made motion (the Universal Animation Library) read into an anatomical pose space and combined with procedural actions; creatures are animated procedurally with foot planting, inertia and ground contact. Every action is solved on the actual proportions of the model.
+
+**Quality gate.** `test/motion-*.test.mjs` plays every action on people and on 20 creature bodies, and long sequences of them, and fails on feet that slide or float, skin below the floor, joints that snap or flip, bodies that jolt and values that are not finite.
+
+From code:
+
+```javascript
+import { createMotionStudio } from './js/core/motion/index.mjs';
+import { canonicalBoneRole } from './js/core/merge_api.mjs';  // reads Mixamo, Unreal, Unity, Rigify… bone names
+
+const studio = createMotionStudio(glbBytes, { roleOf: canonicalBoneRole }); // a rigged GLB
+const { clip, summary } = studio.create('run, jump and wave');
+const withClip = studio.bake([clip]);                         // GLB bytes with the new animation
+const withAll = studio.bake(studio.library());                // the whole move set
+```
 
 ### 🎭 Custom Actions & Animations
 
@@ -557,14 +613,14 @@ window.addEventListener('charanimevent', (e) => console.log(e.detail));
 The **Controller** tab includes four one-click controller presets (**Balanced Adventure**, **Action Combat**, **Arcade Platformer**, **Cinematic Walkthrough**) and a **Controller Test Lab**: scenario camera chips (Studio / Motion / Air / Close Cam), action buttons (Idle, Walk, Sprint, Jump, Roll, Crouch — locomotion buttons drive the real blend tree, exactly like in-game), and a live metrics panel (state, speed, grounded, active animation, camera framing).
 
 #### ↺ Parameter Reset Buttons
-Beside every slider, toggle, or control mapping under **Controller**, **Physics** and **Input Mapping**, there is an `↺` reset button. Clicking it restores that single parameter without clearing the rest of the setup.
+Beside every slider, toggle, or control mapping under **Controller**, **Physics** and **Keys**, there is an `↺` reset button. Clicking it restores that single parameter without clearing the rest of the setup.
 
 ### 🔄 Retargeting & Animation Merging (`merge_api.mjs`)
 
 The Visual Builder uses the canonical server-side module [merge_api.mjs](js/core/merge_api.mjs) (via `server.mjs`) to analyze, retarget and combine characters and animations deterministically.
 
 When using the builder, you can import assets in different ways:
-- **Separate Import:** Load a character in **Import & Rig**, then one or more external animation GLBs/FBXs in **Animate**.
+- **Separate Import:** Load a character in **Character**, then one or more external animation GLBs/FBXs in **Animate**.
 - **Embedded Animations:** A character's own animation groups are available immediately after import; no duplicate upload is required.
 
 After the per-bone change of basis, the merge applies the Babylon.js 9 `AnimatorAvatar` corrections server-side (all on by default, switchable per request):
@@ -584,7 +640,7 @@ Edits in **Animate → Standard Animations** are saved automatically, including 
 
 ## 📥 Exporting & Downloading Options
 
-**Validate & Export** opens with a readiness checklist: character loaded, skeleton present and reviewed, Idle/Walk/Sprint mapped, how many action clips are mapped, and what offline mode cannot export. Each problem has a button that takes you to the fix.
+**Export** opens with a readiness checklist: character loaded, skeleton present and reviewed, Idle/Walk/Sprint mapped, how many action clips are mapped, and what offline mode cannot export. Each problem has a button that takes you to the fix.
 
 ### 🎁 Download everything (.zip) — recommended
 One file with everything a project needs:
@@ -650,5 +706,5 @@ Generates a tailored standalone `character-controller.js` file with your setting
 ## 📚 Credits & License
 
 *   **Rig**: Customized Mixamo skeletal rig.
-*   **Animations**: [Universal Animation Library by Quaternius](https://quaternius.com/packs/universalanimationlibrary.html).
+*   **Animations**: [Universal Animation Library by Quaternius](https://quaternius.com/packs/universalanimationlibrary.html) (CC0). Motion Studio's human motion is derived from it (`scripts/capture-motion.mjs`).
 *   **License**: Licensed under the **MIT License** - see [LICENSE](LICENSE) for details. Keep the copyright notice and attribute the authorship of the Character Controller to **Diego Ramirez** in all copies.

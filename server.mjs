@@ -187,6 +187,7 @@ export function encodeAutoRigReport(report) {
     boneOrientation: report.boneOrientation === 'aligned' ? 'aligned' : undefined,
     propsAttached: report.propsAttached,
     guessMethod: report.guessMethod,
+    bodyPlan: typeof report.bodyPlan === 'string' ? report.bodyPlan : undefined,
     skeletonPreset: report.skeletonPreset,
     presetCompatibility: report.presetCompatibility,
     meshSelection: report.meshSelection ? {
@@ -402,7 +403,7 @@ app.post('/api/convert-fbx', heavyJob, upload.single('file'), async (req, res) =
 // ── Auto-rig: propose default joint positions ───────────────────────────────
 // POST /api/autorig-joints
 // Body: multipart with field "file" (skinless GLB)
-// Optional "options" (JSON string): { bodyPlan: 'humanoid'|'quadruped', fingerCount: 0|2|3|4|5 }
+// Optional "options" (JSON string): { bodyPlan: 'auto'|'humanoid'|'quadruped'|'bird'|'multiped'|'serpent'|'fish'|'object', fingerCount: 0|2|3|4|5 }
 // Response: JSON { joints: {Hips:[x,y,z], ...}, height, bounds, bodyPlan, fingerCount }
 app.post('/api/autorig-joints', heavyJob, upload.single('file'), async (req, res) => {
   try {
@@ -427,14 +428,21 @@ app.post('/api/autorig-joints', heavyJob, upload.single('file'), async (req, res
 // Body: multipart with field "file" (GLB). Skinless meshes come back standing
 // up, facing +Z, feet on y = 0 and centred over the origin (200, binary GLB);
 // meshes already placed that way, or rigged, answer 204. Both carry the JSON
-// X-Autorig-Orientation header ({ ...orientation, placement }).
+// X-Autorig-Orientation header ({ ...orientation, placement, bodyPlan }).
+// Optional "options": { bodyPlan, turn } — turn (degrees) replaces the
+// automatic facing.
 app.post('/api/autorig-orient', heavyJob, upload.single('file'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'No file uploaded (field: file)' });
     assertGLB(req.file);
-    const job = await runTrackedJob(req, 'orient', { file: req.file.buffer, options: {} });
+    let options = {};
+    if (req.body?.options) {
+      try { options = parseOptions(req.body.options); }
+      catch (_) { return res.status(400).json({ error: 'Invalid JSON in options.' }); }
+    }
+    const job = await runTrackedJob(req, 'orient', { file: req.file.buffer, options });
     const info = job.kind === 'binary' ? job : job.data || {};
-    const orientation = { ...(info.orientation || { applied: false }), placement: info.placement || { applied: false } };
+    const orientation = { ...(info.orientation || { applied: false }), placement: info.placement || { applied: false }, bodyPlan: info.bodyPlan };
     res.setHeader('X-Autorig-Orientation', JSON.stringify(orientation));
     if (job.kind !== 'binary') return res.status(204).end();
     const oriented = Buffer.from(job.data);

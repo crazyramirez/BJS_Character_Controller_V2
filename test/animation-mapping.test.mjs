@@ -226,3 +226,39 @@ test('saving other settings before initial loading does not erase pending animat
   run('loadPreferences(); updateExportCode();');
   assert.equal(JSON.parse(storage.get('builder_anim_mappings')).Walk_Loop.from, 18);
 });
+
+test('a clip generated for one body gives way on the next one and comes back with its own', () => {
+  const storage = new Map();
+  const { run } = editor(storage);
+  run(`
+    loadClips(['Idle_Loop', 'Walk_Loop', 'Walk_Tired_Loop']);
+    animMappings.Walk_Loop = { animName: 'Walk_Tired_Loop', from: 0, to: 295, autoMapped: false, generated: true };
+    loadClips([]);
+  `);
+  assert.equal(run('animMappings.Walk_Loop.animName'), 'Walk_Tired_Loop', 'a bare rig keeps the choice');
+  run(`loadClips(['Idle_Loop', 'Walk_Loop']);`);
+  assert.equal(run('animMappings.Walk_Loop.animName'), 'Walk_Loop', 'the next character walks');
+  assert.ok(run("activeCharacter.animCtrl.g.has('Walk_Loop')"));
+  assert.equal('wanted' in JSON.parse(storage.get('builder_anim_mappings')).Walk_Loop, false, 'the choice is not saved for other characters');
+  run(`loadClips(['Idle_Loop', 'Walk_Loop', 'Walk_Tired_Loop']);`);
+  assert.equal(run('animMappings.Walk_Loop.animName'), 'Walk_Tired_Loop');
+  assert.equal(run('animMappings.Walk_Loop.to'), 295);
+});
+
+test('automatic slots take the length of the clip of the character on screen', () => {
+  const { run } = editor();
+  run(`loadClips(['Idle_Loop']); animMappings.Idle_Loop = { animName: 'Idle_Loop', from: 0, to: 270, autoMapped: true }; loadClips(['Idle_Loop']);`);
+  assert.equal(run('animMappings.Idle_Loop.to'), 120);
+});
+
+test('an imported configuration keeps the names of clips and custom actions made in the studio', () => {
+  const { run } = editor();
+  run(`
+    loadClips(['Idle_Loop', 'Walk_Loop']);
+    var imported = normalizeImportedAnimationMappings({ Walk_Loop: { animName: 'Limp', from: 3, to: 40, autoMapped: false, generated: true, ranged: true, extra: 1 } });
+    customAnimations = normalizeImportedCustomActions([{ name: 'coil up', animName: 'Coil_up_Bite', keyTrigger: ['Digit4'] }, { name: 'IDLE2', animName: 'Idle_Loop', keyTrigger: ['Digit5'] }]);
+  `);
+  assert.deepEqual({ ...run('imported.Walk_Loop') }, { animName: 'Limp', from: 3, to: 40, autoMapped: false, generated: true, ranged: true });
+  assert.equal(run('customAnimations[0].animName'), 'Coil_up_Bite');
+  assert.equal(run('playableCustomActions().map(c => c.name).join()'), 'IDLE2', 'an action without its clip is not offered');
+});
