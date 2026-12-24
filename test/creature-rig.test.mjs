@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { autoRigGLB, guessJoints, orientGLB } from '../js/core/autorig_api.mjs';
 import { creatureHierarchy } from '../js/core/autorig_creature.mjs';
-import { creatureGlb, MODELS, randomBody } from './creature-models.mjs';
+import { creatureGlb, MODELS, randomBody, SWIMMERS, swimmerGlb } from './creature-models.mjs';
 import { createIO } from './helpers.mjs';
 
 const quiet = async work => { const { log, warn } = console; console.log = console.warn = () => {}; try { return await work(); } finally { Object.assign(console, { log, warn }); } };
@@ -20,6 +20,17 @@ test('every creature is recognised from the front, the side, behind and askew', 
       if (found.bodyPlan !== plan) wrong.push(`${name} at ${degrees}: ${found.bodyPlan}`);
       if (!(found.confidence > 0.6)) wrong.push(`${name} at ${degrees}: confidence ${found.confidence}`);
     }
+  }
+  assert.deepEqual(wrong, []);
+});
+
+// Belly fins look like legs: the tail fin, upright or flat, has the last word.
+test('fish, sharks, dolphins and whales swim, head first', async () => {
+  const wrong = [];
+  for (const name of Object.keys(SWIMMERS)) for (const degrees of [0, 90, 180, 217]) {
+    const yaw = degrees * Math.PI / 180, found = await guess(await swimmerGlb(name, { yaw })), head = point(found.joints.Head), tail = point(found.joints.Hips);
+    const forward = ((head[0] - tail[0]) * Math.sin(yaw) + (head[2] - tail[2]) * Math.cos(yaw)) / Math.hypot(head[0] - tail[0], head[2] - tail[2]);
+    if (found.bodyPlan !== 'fish' || forward < 0.95) wrong.push(`${name} at ${degrees}: ${found.bodyPlan}, head ${forward.toFixed(2)}`);
   }
   assert.deepEqual(wrong, []);
 });
@@ -48,7 +59,7 @@ for (const [half, names] of [NAMES.filter((_, i) => i % 2), NAMES.filter((_, i) 
 // Bodies that were once taken for something else, or whose legs were misplaced.
 test('hard bodies stay solved', async () => {
   const wrong = [];
-  for (const [name, seed] of [['dragon', 447], ['dragon', 577], ['dragon', 148], ['giraffe', 577], ['giraffe', 646], ['giraffe', 757], ['fish', 125], ['fish', 239], ['pig', 303], ['bear', 348], ['bear', 321], ['table', 304], ['table', 310], ['crab', 224], ['spider', 360]]) {
+  for (const [name, seed] of [['dragon', 447], ['dragon', 577], ['dragon', 148], ['giraffe', 577], ['giraffe', 646], ['giraffe', 757], ['fish', 125], ['fish', 239], ['pig', 303], ['bear', 348], ['bear', 321], ['table', 304], ['table', 310], ['crab', 224], ['spider', 360], ['dragon', 8042], ['bird', 5010], ['trex', 2035], ['trex', 6231]]) {
     const body = await randomBody(name, seed), found = await guess(body.glb);
     const off = Object.entries(body.joints).map(([joint, truth]) => (found.joints[joint] ? Math.hypot(...body.back(point(found.joints[joint])).map((v, i) => v - truth[i])) / body.extent : 9));
     if (found.bodyPlan !== body.plan || Math.max(0, ...off) > TOLERANCE) wrong.push(`${body.about}: ${found.bodyPlan}, off by ${Math.max(0, ...off).toFixed(2)}`);

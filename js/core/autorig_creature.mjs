@@ -487,6 +487,43 @@ function sideProfile(s, b) {
   return { columns, zAt, at, top: z => pick(z, 'top'), bottom: z => pick(z, 'bottom'), height: z => pick(z, 'top') - pick(z, 'bottom'), halfWidth };
 }
 
+/**
+ * Which end carries a tail fin, −1 or 1, or 0 for none: past the narrowest
+ * place of the tail the body spreads again into a thin blade, upright on a fish
+ * and flat on a dolphin. The belly hangs low; an animal on legs has no such fin.
+ */
+export function tailFin(s, b) {
+  const { cell } = s, [sx, sy] = s.size, long = b.zMax - b.zMin, count = Math.ceil(long / cell) + 1;
+  if (!(long > 0.6 * sy) || sx > 0.62 * long) return 0;
+  const low = new Float32Array(count).fill(Infinity), high = new Float32Array(count).fill(-Infinity), half = new Float32Array(count), left = new Float32Array(count), right = new Float32Array(count);
+  for (let i = 0; i < s.g.n; i++) {
+    const c = clamp(Math.round((b.z[i] - b.zMin) / cell), 0, count - 1), x = b.x[i];
+    low[c] = Math.min(low[c], b.y[i]); high[c] = Math.max(high[c], b.y[i]); half[c] = Math.max(half[c], Math.abs(x));
+    left[c] = Math.max(left[c], x); right[c] = Math.max(right[c], -x);
+  }
+  const slices = (from, to) => { const out = []; for (let c = Math.ceil(from * (count - 1)); c <= to * (count - 1); c++) if (high[c] >= low[c]) out.push({ tall: high[c] - low[c] + cell, wide: 2 * half[c] + cell, low: low[c], left: left[c], right: right[c] }); return out; };
+  const middle = slices(0.3, 0.7);
+  if (middle.length < 4 || medianOf(middle.map(q => q.low)) > 0.3 * sy) return 0;
+  const girth = Math.max(...middle.map(q => q.tall)), broad = medianOf(middle.map(q => q.wide));
+  if (girth < 0.12 * long) return 0; // a snake
+  let best = 0, strength = 0;
+  for (const end of [-1, 1]) {
+    const part = (from, to) => (end < 0 ? slices(from, to) : slices(1 - to, 1 - from));
+    const blade = part(0, 0.13), stalk = part(0.08, 0.36);
+    if (blade.length < 2 || !stalk.length) continue;
+    const tall = Math.max(...blade.map(q => q.tall)), wide = Math.max(...blade.map(q => q.wide));
+    const thinTall = Math.min(...stalk.map(q => q.tall)), thinWide = Math.min(...stalk.map(q => q.wide));
+    const upright = tall > 1.6 * thinTall && tall > 0.3 * sy && wide < Math.max(0.3 * tall, 3.1 * cell) && thinTall < 0.6 * girth ? tall / thinTall : 0;
+    // Flukes reach out alike to both sides of a slender body; the wing of a
+    // dragon seen lengthwise is as flat, and does neither.
+    const [l, r] = ['left', 'right'].map(side => Math.max(...blade.map(q => q[side])));
+    const flukes = girth < 0.38 * long && tall > 0.2 * sy && Math.min(l, r) > 0.6 * Math.max(l, r);
+    const flat = flukes && wide > 1.8 * thinWide && wide > 0.6 * broad && tall < 0.4 * wide && thinWide < 0.6 * broad && thinTall < 0.6 * girth ? wide / thinWide : 0;
+    if (Math.max(upright, flat) > strength) { strength = Math.max(upright, flat); best = end; }
+  }
+  return best;
+}
+
 // ── Standing legs from horizontal slices ─────────────────────────────────────
 // Ground contacts on each side of the mirror plane, tracked upwards slice by
 // slice until they join the trunk. Legs that touch each other across the plane
@@ -669,6 +706,7 @@ export function headVotes(s, plan, legs, ends, named = 0) {
     let mean = 0; for (let i = 0; i < n; i++) mean += b.z[i];
     vote('taper', (mean / n - (b.zMin + b.zMax) / 2) / (0.06 * (b.zMax - b.zMin)), 1);
     vote('blunt', (tipDepth(1) - tipDepth(-1)) / (0.25 * s.deepest), 1);
+    if (plan === 'fish') vote('fin', -tailFin(s, b), 3);
   }
   // Ears, horns, antennae: small raised pairs at one end. A fan of tail
   // feathers looks like many of them, so they count once.
@@ -743,9 +781,12 @@ export function classifyBody(s) {
   const small = s.pairs.filter(p => p.ground && p.length > 0.05 * scale && p.cost < 0.12);
   const result = (plan, certainty, reason) => {
     const need = plan === 'quadruped' ? 2 : plan === 'bird' ? 1 : 0, graph = ground.length >= need ? ground : small;
-    return { plan, certainty, reason, legs: standing.length < need && graph.length === need ? graphLegs(s, body, graph) : standing, body };
+    return { plan, certainty, reason, legs: standing.length < need && graph.length === need ? graphLegs(s, body, graph) : standing, body,
+      made: reason === 'four supports and no head' || reason === 'a compact block' }; // furniture and boxes stand as they were made
   };
   const axisBeyond = beyondLegs(s, body, standing);
+  // Belly fins point down like little legs; the tail fin says what they are.
+  if (tailFin(s, body)) return { ...result('fish', 0.9, 'a body with a tail fin'), swims: true };
   if (upright) {
     // A tall neck on four long legs: people have arms, and one pair of feet.
     const tall = lengths => Math.min(...lengths) > 0.1 * sy && Math.max(...lengths) > 0.2 * sy;
@@ -757,7 +798,11 @@ export function classifyBody(s) {
     const rod = Math.max(sx, sz) < 0.4 * sy && s.g.n * s.cell ** 3 < 0.16 * sx * sy * sz && !raised.some(p => p.length > 0.2 * sy);
     if ((slab || rod) && !ground.length) return result('object', 0.7, 'a flat or rod-like shape');
     if (standing.length >= 2 && spread > 0.45 * sz && spread > 0.22 * sy && ground.length >= 2 && axisBeyond.both < 0.02) return result('object', 0.6, 'four supports and no head');
-    return result('humanoid', ground.length === 1 && raised.length ? 0.95 : 0.6, 'an upright body');
+    const person = result('humanoid', ground.length === 1 && raised.length ? 0.95 : 0.6, 'an upright body');
+    // Arms and two long legs under them, not the wings and tail of a plane.
+    // Legs are alike too; a wing and a tail that happen to point down are not.
+    person.walks = person.certainty > 0.9 && steepPair(ground[0]) && ground[0].length > 0.22 * sy && ground[0].cost < 0.2;
+    return person;
   }
   // Crates, barrels, vehicles: a body fills its box only when it is a plain tube.
   const extents = s.size.slice().sort((p, q) => p - q);
@@ -815,6 +860,8 @@ export function classifyBody(s) {
   const at = standing.length === 1 ? (standing[0][0].z + standing[0][1].z) / 2 : NaN;
   const pair = under(at) && standing[0].some(l => l.foot.inner > 1);
   if ((steep || pair) && ground.length < 2) return supports() ? result('object', 0.6, 'supports and no head') : result('bird', 0.85, 'two legs under a horizontal body');
+  // Legs far from the middle of a body with a big breast or tail still stand.
+  if (wings.length && sx > 0.8 * sz && ground.length === 1 && !sideways(ground[0].plus) && !sideways(ground[0].minus) && ground[0].length > 0.15 * scale) return result('bird', 0.8, 'two legs and spread wings');
   if (wings.length && sx > 0.8 * sz) return result('bird', 0.7, 'spread wings and no standing legs');
   if (standing.length > 2) return result('multiped', 0.55, `${2 * standing.length} ground contacts`);
   // Limbless: measure the trunk.
@@ -1194,7 +1241,7 @@ function placeBird(s, b, legs, notes) {
   if (dist3(joints.Neck, joints.Spine2) < 0.02 * scale) joints.Neck[2] = joints.Spine2[2] + 0.02 * scale;
   if (pair) {
     pair.forEach(l => {
-      const side = l.side > 0 ? 'Left' : 'Right', y = Math.max(lerp(profile.bottom(hipZ), profile.top(hipZ), 0.35), l.top + 0.03 * scale);
+      const side = l.side > 0 ? 'Left' : 'Right', inside = t => lerp(profile.bottom(hipZ), profile.top(hipZ), t), y = clamp(l.top + 0.03 * scale, inside(0.35), inside(0.5)); // a thigh along the flank looks like more leg
       const hip = [l.side * Math.min(legRoot(l).x, 0.75 * (profile.halfWidth(hipZ, y - 0.05 * scale, y) || 1)), y, hipZ + 0.01 * scale];
       const q = legJoints(l, hip, [0.66, 0.31], { bow: 1 });
       joints[`${side}UpLeg`] = hip; joints[`${side}Leg`] = q.upper; joints[`${side}Foot`] = q.lower; joints[`${side}ToeBase`] = q.paw;

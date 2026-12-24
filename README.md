@@ -539,10 +539,12 @@ The mesh is voxelized and filled, so open and self-intersecting meshes work too.
 | Bird | Two legs, wings (folded or spread), neck, tail. Also two-legged dinosaurs |
 | Many legs | 3 to 6 pairs of legs, abdomen, claws and antennae |
 | Snake / worm | One chain along the whole body, straight or curved |
-| Fish | Spine and tail along the body |
+| Fish | Spine and tail along the body, recognised by the tail fin: upright on a fish or shark, flat on a dolphin or whale |
 | Object | A stack of joints that squash, bend and stretch it: crates, swords, furniture |
 
-`test/creature-rig.test.mjs` checks 20 kinds of bodies with known anatomy at several headings and with random proportions, girth, mesh density, size and position. In the last measured run 3,600 random bodies were all recognised, with every joint within 13% of the body length of its true place and a mean worst joint of 4%. These bodies are synthetic: a sculpted model with fused legs, fur or clothes can still need a joint moved by hand, and the Builder asks when it is unsure.
+**Models saved lying down** (Z up, as many 3D programs export) are stood up and turned to the front on import: animals on their legs, a fish hung by its nose or tail, and people, also when a backpack or a holster spoils their symmetry. Furniture and crates stay as they were made. A snake saved on end looks like a pole: pick *Snake / worm* in **It is a…** and it is laid down. A tree, a bottle or a lamp can look like a person; the Builder is then unsure and asks, and *Object* settles it. `test/autorig-standing.test.mjs` keeps this working.
+
+`test/creature-rig.test.mjs` checks 20 kinds of bodies with known anatomy at several headings and with random proportions, girth, mesh density, size and position. In the last measured run (24 December 2026) 1,040 random bodies were all recognised; 1,039 had every joint within 13% of the body length of its true place, the other one had an elbow at 14%, and the mean worst joint was 4%. These bodies are synthetic: a sculpted model with fused legs, fur or clothes can still need a joint moved by hand, and the Builder asks when it is unsure.
 
 ### ✨ Motion Studio (animations from a sentence)
 

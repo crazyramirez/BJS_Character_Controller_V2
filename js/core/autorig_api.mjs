@@ -825,10 +825,21 @@ function canonicalizeFacing(doc, skinXforms, bodyMeshes, options = {}) {
   let rotation = [0, 0, 0, 1], upAxis = '+Y';
   const steps = []; // applied scene rotations, in order (cache replay)
   const creature = isCreaturePlan(options.bodyPlan);
-  if (!creature) {
-    const lying = detectUpAxis(pts);
+  let reader = null;
+  const walks = q => {
+    reader ??= planReader(doc, skinXforms, { ...options, autoOrient: false });
+    return !!reader('humanoid', q, true)?.walks;
+  };
+  {
+    let lying = options.tip || (!creature ? detectUpAxis(pts) : options.tip === null ? null : creatureTip(doc, skinXforms, options));
+    // Nobody who already stands on two legs is turned upside down.
+    if (lying && !options.tip && !creature && lying.label === '-Y') {
+      const stands = turn => [0, Math.PI / 2].some(yaw => walks(quatMul(yawQuat(yaw), turn)));
+      if (stands([0, 0, 0, 1]) && !stands(lying.q)) lying = null;
+    }
     if (lying) {
       rotateScene(doc, lying.q, skinXforms);
+      reader = null;
       steps.push(lying.q);
       rotation = lying.q;
       upAxis = lying.label;
@@ -841,6 +852,15 @@ function canonicalizeFacing(doc, skinXforms, bodyMeshes, options = {}) {
   if (!(maxY - minY > 0)) return none;
   const mirror = creature ? creatureYaw(pts, minY, maxY - minY) : detectMirrorYaw(pts, minY, maxY - minY);
   const symmetry = +mirror.score.toFixed(3), baseline = +mirror.baseline.toFixed(3);
+  if (!creature && (mirror.correct || baseline < 0.55)) {
+    // Two legs side by side under two arms settle it when the gear a person
+    // carries spoils the symmetry.
+    const yaw = mirror.correct ? mirror.yaw : 0;
+    if (!walks(yawQuat(yaw))) {
+      if (yaw && walks(yawQuat(0))) mirror.correct = false;
+      else if (walks(yawQuat(yaw + Math.PI / 2))) Object.assign(mirror, { correct: true, yaw: yaw + Math.PI / 2 });
+    }
+  }
   if (!mirror.correct && upAxis === '+Y') return { ...none, symmetry: baseline };
   let yaw = mirror.correct ? mirror.yaw : 0;
   if (yaw) {
@@ -928,13 +948,20 @@ function agreedPlan(classifyOn) {
   return { ...best, certainty: Math.min(best.certainty, 0.4 + 0.5 * votes[plan] / seen.reduce((a, c) => a + weight(c), 0)) };
 }
 
-/**
- * Which body plan does the mesh have? Works on transformed copies, so the
- * document keeps its frame. A lying person is stood up before deciding.
- */
-function detectPlan(doc, skinXforms, options = {}) {
+// Frames a body may have been saved in, by the axis its back points along.
+// Z up is what most 3D programs use, and what an export without conversion keeps.
+const QUARTER = Math.SQRT1_2;
+const TIPS = [
+  { q: [-QUARTER, 0, 0, QUARTER], label: '+Z' }, { q: [QUARTER, 0, 0, QUARTER], label: '-Z' },
+  { q: [0, 0, QUARTER, QUARTER], label: '+X' }, { q: [0, 0, -QUARTER, QUARTER], label: '-X' },
+  { q: [0, 0, 1, 0], label: '-Y' },
+];
+const onItsLegs = seen => !!seen?.legs?.length && ['quadruped', 'bird', 'multiped'].includes(seen.plan) && seen.certainty >= 0.75;
+
+// Reads the body plan of a transformed copy: classify(selection, turn, quick).
+function planReader(doc, skinXforms, options) {
   const parents = buildParentMap(doc), cache = new Map();
-  const classify = (selection, up = null) => {
+  return (selection, up = null, quick = false) => {
     const bodyMeshes = selectBodyMeshes(doc, skinXforms, { ...options, bodyPlan: selection });
     let pts = collectWorldVertices(doc, skinXforms, bodyMeshes, 40000);
     if (pts.length < 64) return null;
@@ -947,16 +974,67 @@ function detectPlan(doc, skinXforms, options = {}) {
       const { yaw } = creatureYaw(pts, minY, maxY - minY);
       if (yaw) rotation = quatMul(yawQuat(yaw), rotation);
     }
-    const m = quatMatrix(rotation), transforms = new Map();
-    for (const node of doc.getRoot().listNodes()) {
-      if (node.getMesh()) transforms.set(node, mat4Mul(m, skinXforms.get(node) || worldMatrixOf(node, parents, cache)));
+    const read = q => {
+      const m = quatMatrix(q), transforms = new Map();
+      for (const node of doc.getRoot().listNodes()) {
+        if (node.getMesh()) transforms.set(node, mat4Mul(m, skinXforms.get(node) || worldMatrixOf(node, parents, cache)));
+      }
+      const bounds = computeWorldBounds(doc, transforms, bodyMeshes);
+      const size = [0, 1, 2].map(k => bounds.max[k] - bounds.min[k]);
+      const classifyOn = cells => {
+        const vox = voxelizeSolid(doc, transforms, bounds, cells, bodyMeshes), structure = vox && analyzeStructure(vox, bounds);
+        return structure && classifyBody(structure);
+      };
+      const seen = quick ? classifyOn(72) : agreedPlan(classifyOn);
+      return { size, seen: seen && { ...seen, flat: size[1] < 0.5 * Math.max(size[0], size[2]) } };
+    };
+    const { size, seen } = read(rotation);
+    // Things carried on one side spoil the mirror plane of a person, and the
+    // span of the arms gets taken for the length of the body.
+    if (options.autoOrient !== false && size[1] > 0.6 * size[2] && seen && !seen.walks && !seen.made && !onItsLegs(seen)) {
+      const across = read(quatMul(yawQuat(Math.PI / 2), rotation)).seen;
+      if (across?.walks) return across;
     }
-    const bounds = computeWorldBounds(doc, transforms, bodyMeshes);
-    return agreedPlan(cells => {
-      const vox = voxelizeSolid(doc, transforms, bounds, cells, bodyMeshes), structure = vox && analyzeStructure(vox, bounds);
-      return structure && classifyBody(structure);
-    });
+    return seen;
   };
+}
+
+/**
+ * The turn that puts an animal back on its feet, or null when it already
+ * looks like what it is said to be. A limbless body only tells lying from
+ * standing on end.
+ */
+function creatureTip(doc, skinXforms, options) {
+  const plan = options.bodyPlan;
+  if (plan === 'object' || options.autoOrient === false) return null;
+  const classify = planReader(doc, skinXforms, options);
+  const limbless = plan === 'fish' || plan === 'serpent', fits = seen => seen?.plan === plan && (limbless || onItsLegs(seen));
+  const quick = classify(plan, null, true);
+  if (!quick || fits(quick)) return null;
+  const asIs = classify(plan);
+  if (fits(asIs)) return null;
+  if (limbless) {
+    const { min, max } = computeWorldBounds(doc, skinXforms, selectBodyMeshes(doc, skinXforms, options));
+    if (max[1] - min[1] < 1.5 * Math.max(max[0] - min[0], max[2] - min[2])) return null;
+    return classify(plan, TIPS[0].q)?.plan === plan ? TIPS[0] : null;
+  }
+  let best = null;
+  for (const tip of TIPS) {
+    const seen = classify(plan, tip.q);
+    if (!fits(seen) || (asIs?.plan === plan && seen.certainty < asIs.certainty + 0.15)) continue;
+    if (tip === TIPS[0]) return tip;
+    if (!best || seen.certainty > best.certainty) best = { tip, certainty: seen.certainty };
+  }
+  return best?.tip || null;
+}
+
+/**
+ * Which body plan does the mesh have? Works on transformed copies, so the
+ * document keeps its frame. A lying person or animal is stood up before
+ * deciding; an animal's `tip` says how.
+ */
+function detectPlan(doc, skinXforms, options = {}) {
+  const classify = planReader(doc, skinXforms, options);
   const seen = classify('auto');
   if (!seen) return { plan: 'humanoid', certainty: 0, reason: 'too little geometry to tell' };
   if (seen.plan !== 'humanoid' && seen.certainty < 0.9 && options.autoOrient !== false) {
@@ -965,7 +1043,18 @@ function detectPlan(doc, skinXforms, options = {}) {
     const standing = lying && classify('humanoid', lying.q);
     if (standing?.plan === 'humanoid' && standing.certainty >= 0.9) return standing;
   }
-  return seen;
+  // Lying face down, a person rests on hands and toes like on four legs.
+  const prone = seen.flat && (seen.plan === 'quadruped' || seen.plan === 'bird');
+  if ((prone || !onItsLegs(seen)) && !seen.made && options.autoOrient !== false) {
+    // Seen from above, a spider spreads its legs like a person.
+    const person = seen.plan === 'humanoid' && seen.certainty >= 0.9;
+    const tipped = person && classify('auto', TIPS[0].q, true)?.plan !== 'multiped' ? null : classify('auto', TIPS[0].q);
+    const sure = onItsLegs(tipped) && (tipped.certainty >= 0.85 || seen.certainty <= 0.5);
+    if (!onItsLegs(seen) && sure && (!person || tipped.plan === 'multiped')) return { ...tipped, tip: TIPS[0] };
+    if (tipped?.walks && seen.plan !== 'humanoid') return { ...tipped, tip: TIPS[0] };
+    if (tipped?.swims && !person && !onItsLegs(seen) && !seen.swims) return { ...tipped, tip: TIPS[0] };
+  }
+  return { ...seen, tip: null };
 }
 
 export function guessJointsFromBounds({ min, max }, forwardZ = 1) {
@@ -2384,13 +2473,31 @@ export async function orientGLB(buffer, options = {}) {
     try { body = detectPlan(doc, new Map(), options); }
     catch (_) { body = { plan: 'humanoid', certainty: 0, reason: 'the geometry could not be analyzed' }; } // strips, points…
   }
-  options = { ...options, bodyPlan: body.plan };
+  options = { ...options, bodyPlan: body.plan, tip: body.tip };
   const bodyPlan = { plan: body.plan, certainty: +body.certainty.toFixed(2), reason: body.reason };
   progress('orient', 0.35);
   const bodyMeshes = selectBodyMeshes(doc, new Map(), options);
   // `turn` (degrees about the vertical) replaces the automatic facing: the
   // person looking at the model knows better where its front is.
-  const front = { bodyMeshes, orientation: Number.isFinite(options.turn) ? turnScene(doc, options.turn) : canonicalizeFacing(doc, new Map(), bodyMeshes, options), forwardZ: 1 };
+  const front = { bodyMeshes, forwardZ: 1 };
+  if (Number.isFinite(options.turn)) {
+    const tip = isCreaturePlan(body.plan) ? (options.tip !== undefined ? options.tip : creatureTip(doc, new Map(), options)) : null;
+    if (tip) rotateScene(doc, tip.q);
+    front.orientation = turnScene(doc, options.turn);
+  } else {
+    front.orientation = canonicalizeFacing(doc, new Map(), bodyMeshes, options);
+    // People already standing across X keep their ±Z facing there; here they
+    // turn to face the way they will walk.
+    if (body.plan === 'humanoid' && options.autoOrient !== false) {
+      let bounds = null;
+      try { bounds = computeWorldBounds(doc, new Map(), bodyMeshes); } catch (_) { /* strips, points */ }
+      if (bounds && detectForwardZ(doc, bounds, new Map(), bodyMeshes) < 0) {
+        const { rotation = [0, 0, 0, 1], yawDegrees = 0, upAxis, symmetry = 0, baseline = symmetry, steps = [] } = front.orientation, half = yawQuat(Math.PI);
+        rotateScene(doc, half);
+        front.orientation = describeOrientation({ rotation: quatMul(half, rotation), yaw: yawDegrees * Math.PI / 180 + Math.PI, upAxis, symmetry, baseline, steps: [...steps, half] });
+      }
+    }
+  }
   progress('analyze', 0.6);
   let center = null;
   if (isCreaturePlan(body.plan)) {
@@ -2427,7 +2534,7 @@ export async function guessJoints(buffer, options = {}) {
   let detected = null;
   if (options.bodyPlan === 'auto') {
     detected = existingCreaturePlan(doc) || detectPlan(doc, skinXf, options);
-    options = { ...options, bodyPlan: detected.plan };
+    options = { ...options, bodyPlan: detected.plan, tip: detected.tip };
   }
   let layout = buildRigLayout(options);
   // Skinless inputs share the cached canonical analysis with autoRigGLB.
@@ -4288,7 +4395,8 @@ export async function autoRigGLB(buffer, options = {}) {
   const preset = resolveSkeletonPreset(presetId);
   if (options.bodyPlan === 'auto') {
     const xf = skinWorldXforms(doc);
-    options = { ...options, bodyPlan: (existingCreaturePlan(doc) || detectPlan(doc, xf, options)).plan };
+    const found = existingCreaturePlan(doc) || detectPlan(doc, xf, options);
+    options = { ...options, bodyPlan: found.plan, tip: found.tip };
   }
   let layout = buildRigLayout(options);
   const creature = isCreaturePlan(layout.bodyPlan);

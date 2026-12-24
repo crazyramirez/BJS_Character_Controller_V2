@@ -186,6 +186,25 @@ export const MODELS = {
   table: () => ({ plan: 'object', parts: [...[-0.3, -0.15, 0, 0.15, 0.3].map(z => [[-0.45, 0.6, z], [0.45, 0.6, z], 0.05, 0.05]), ...mirrored([[[0.4, 0.02, 0.28], [0.4, 0.6, 0.28], 0.03, 0.035], [[0.4, 0.02, -0.28], [0.4, 0.6, -0.28], 0.03, 0.035]])], joints: {} }),
 };
 
+// Swimmers with thin fins, two pairs of which point down like little legs.
+const fan = (from, tips, r0 = 0.02, r1 = 0.008) => tips.flatMap(tip => chain([from, tip], [r0, r1]));
+const hull = (length, height, width) => wave(17, t => {
+  const z = length * (0.5 - t * 16 / 17), girth = Math.sin(Math.PI * (0.06 + 0.86 * t) ** 0.8) ** 0.8, r = Math.max(0.018, width * girth);
+  return [-0.8, 0, 0.8].map(q => q * (height - width) * girth).map(y => [[0, y, z], [0, y, z - length / 16], r, r]);
+}).flat();
+const upright = (z0, y0, z1, ys, r = 0.008) => ys.flatMap(y => chain([[0, y0, z0], [0, y0 + y, z1]], [r * 1.5, r]));
+const level = (z0, z1, xs, r = 0.01) => mirrored(xs.flatMap(x => chain([[0, 0, z0], [x, 0, z1]], [r * 1.5, r])));
+export const SWIMMERS = {
+  carp: () => [...hull(1, 0.15, 0.08), ...upright(-0.48, 0, -0.7, [-0.18, -0.12, -0.06, 0, 0.06, 0.12, 0.18]), ...upright(0.1, 0.1, -0.05, [0.1, 0.06]),
+    ...mirrored([...fan([0.05, -0.1, 0.12], [[0.1, -0.2, 0.02], [0.09, -0.19, -0.02]]), ...fan([0.06, -0.05, 0.28], [[0.13, -0.1, 0.18]])])],
+  shark: () => [...hull(1.4, 0.13, 0.1), ...upright(-0.68, 0, -0.95, [0.34, 0.26, 0.18, 0.08, 0, -0.08, -0.15]), ...upright(0.1, 0.1, -0.05, [0.2, 0.14, 0.08]),
+    ...mirrored(fan([0.08, -0.05, 0.3], [[0.4, -0.16, 0.08], [0.33, -0.13, 0.12], [0.26, -0.1, 0.1]]))],
+  dolphin: () => [...hull(1.4, 0.14, 0.11), ...chain([[0, 0, 0.68], [0, -0.02, 0.85]], [0.05, 0.03]), ...level(-0.68, -0.86, [0.05, 0.12, 0.2, 0.28]), ...upright(0.05, 0.1, -0.1, [0.16, 0.1]),
+    ...mirrored(fan([0.09, -0.06, 0.3], [[0.27, -0.18, 0.1], [0.22, -0.15, 0.14]]))],
+  whale: () => [...hull(1.8, 0.24, 0.22), ...level(-0.88, -1.1, [0.08, 0.18, 0.28, 0.38], 0.014), ...mirrored(fan([0.18, -0.12, 0.4], [[0.5, -0.22, 0.2], [0.42, -0.2, 0.25]], 0.03, 0.014))],
+};
+export const swimmerGlb = (name, options = {}) => toGlb(surfaceNets(SWIMMERS[name](), 96), options);
+
 export async function creatureGlb(name, options = {}) {
   const model = MODELS[name]();
   const mesh = surfaceNets(model.parts, options.resolution || 72);

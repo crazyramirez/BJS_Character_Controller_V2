@@ -396,7 +396,9 @@
     $('motion-body').hidden = !ready;
     if (!ready || shownFor === current.kind) return;
     shownFor = current.kind;
-    $('motion-ideas').replaceChildren(...current.ideas(LANG).map(text => chip(text, () => useText(text))));
+    const ideas = current.ideas(LANG);
+    $('motion-ideas').replaceChildren(...ideas.map(text => chip(text, () => useText(text))));
+    $('motion-prompt').placeholder = `Say what it does… ${(ideas[1] || ideas[0]).toLowerCase()}`;
     renderCatalog(current.catalog());
   }
 
