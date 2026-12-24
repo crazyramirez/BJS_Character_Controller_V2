@@ -1,7 +1,7 @@
 {
   "name": "bjs-character-controller-builder",
   "productName": "BJS Character Controller Builder",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "description": "Build, configure and export a BabylonJS character controller.",
   "main": "electron/main.cjs",
   "scripts": {

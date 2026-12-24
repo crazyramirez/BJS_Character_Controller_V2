@@ -5,3 +5,5 @@ dist
 .env
 /__Graphics__
 /scratch
+/releases
+*.tgz
